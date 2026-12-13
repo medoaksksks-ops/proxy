@@ -1465,8 +1465,9 @@ const poManager = (() => {
       const bgConfig = { fetch: (u, o) => fetch(u, o), globalObj: globalThis, identifier: visitorData, requestKey: REQUEST_KEY };
       const challenge = await BG.Challenge.create(bgConfig);
       if (!challenge) throw new Error('BotGuard challenge unavailable');
-      const js = challenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
-      if (!js) throw new Error('BotGuard interpreter script missing');
+      const ij = challenge.interpreterJavascript;
+      const js = (typeof ij === 'string' ? ij : (ij && (ij.privateDoNotAccessOrElseSafeScriptWrappedValue || ij.value || ij.script))) || challenge.script || challenge.interpreter;
+      if (!js || typeof js !== 'string') throw new Error('BotGuard interpreter script missing | challengeKeys=' + Object.keys(challenge).join(',') + ' | interpreterType=' + typeof ij + (ij && typeof ij === 'object' ? ' keys=' + Object.keys(ij).join(',') : ''));
       new Function(js)();
       const result = await BG.PoToken.generate({ program: challenge.program, globalName: challenge.globalName, bgConfig });
       if (!result?.poToken) throw new Error('PoToken generation returned empty');
