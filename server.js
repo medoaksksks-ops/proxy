@@ -1470,8 +1470,9 @@ const poManager = (() => {
       if (!js || typeof js !== 'string') throw new Error('BotGuard interpreter script missing | challengeKeys=' + Object.keys(challenge).join(',') + ' | interpreterType=' + typeof ij + (ij && typeof ij === 'object' ? ' keys=' + Object.keys(ij).join(',') : ''));
       new Function(js)();
       const result = await BG.PoToken.generate({ program: challenge.program || challenge.challenge, globalName: challenge.globalName, bgConfig });
-      if (!result?.poToken) throw new Error('PoToken generation returned empty');
-      return { token: result.poToken, visitorData };
+      const tok = typeof result === 'string' ? result : (result && (result.poToken || result.token));
+      if (!tok) throw new Error('PoToken generation returned empty | resultType=' + typeof result + (result && typeof result === 'object' ? ' keys=' + Object.keys(result).join(',') : '') + ' | challengeKeys=' + Object.keys(challenge).join(',') + ' | scriptLen=' + String(js).length);
+      return { token: tok, visitorData };
     } finally {
       if (prevWindow === undefined) delete globalThis.window; else globalThis.window = prevWindow;
       if (prevDocument === undefined) delete globalThis.document; else globalThis.document = prevDocument;
