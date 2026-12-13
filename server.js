@@ -829,6 +829,8 @@ function itCollect(root, out = [], depth = 0) {
   for (const [k, v] of Object.entries(root)) {
     if (VIDEO_RENDERER_KEYS.includes(k) && v && v.videoId) out.push({ kind: 'r', n: v });
     else if (k === 'lockupViewModel' && v && v.contentId && String(v.contentType || '').includes('VIDEO')) out.push({ kind: 'l', n: v });
+    else if (k === 'reelItemRenderer' && v && v.videoId) out.push({ kind: 'reel', n: v });
+    else if (k === 'shortsLockupViewModel' && v) out.push({ kind: 'sl', n: v });
     else if (v && typeof v === 'object') itCollect(v, out, depth + 1);
   }
   return out;
@@ -869,10 +871,20 @@ function itFromLockup(l) {
   const ago = parts.find(p => /\bago\b|منذ|streamed|premiere/i.test(p)) || '';
   return itBuild(l.contentId, title, author, browseId, itDuration(durText), itViews(viewsText), isLive, ago);
 }
+function itFromReel(r) {
+  const it = itBuild(r.videoId, itText(r.headline), '', '', 30, itViews(itText(r.viewCountText)), false, '');
+  if (it) it.is_short = true; return it;
+}
+function itFromShortsLockup(l) {
+  const id = (itFindAll(l, 'videoId')[0]) || String(l.entityId || '').replace(/^shorts-shelf-item-/, '');
+  const title = itText(l.overlayMetadata && l.overlayMetadata.primaryText) || itText(l.accessibilityText || '');
+  const it = itBuild(id, title, '', '', 30, itViews(itText(l.overlayMetadata && l.overlayMetadata.secondaryText)), false, '');
+  if (it) it.is_short = true; return it;
+}
 function itItems(data) {
   const seen = new Set(); const out = [];
   for (const c of itCollect(data)) {
-    const item = c.kind === 'r' ? itFromRenderer(c.n) : itFromLockup(c.n);
+    const item = c.kind === 'r' ? itFromRenderer(c.n) : c.kind === 'l' ? itFromLockup(c.n) : c.kind === 'reel' ? itFromReel(c.n) : itFromShortsLockup(c.n);
     if (item && !seen.has(item.id)) { seen.add(item.id); out.push(item); }
   }
   return out;
@@ -1126,7 +1138,7 @@ function mapFlatEntry(item, excludeId) {
     isLive: !!item.is_live,
     wasLive: !!item.was_live,
     liveStatus: item.live_status || null,
-    isShort: !!(item.duration && item.duration > 0 && item.duration <= 60) || /#shorts/i.test(item.title || ''),
+    isShort: !!item.is_short || !!(item.duration && item.duration > 0 && item.duration <= 60) || /#shorts/i.test(item.title || ''),
     url: `https://www.youtube.com/watch?v=${item.id}`
   };
 }
@@ -2430,6 +2442,96 @@ app.get('/search', async (req, res) => {
 /**
  * GET /related?v=VIDEO_ID&limit=10&page=1
  */
+
+// ==========================================================================
+// 🎞️ SHORTS — فيد فيديوهات قصيرة مخصّص (خوارزمية: اهتمامات + تجديد + تنوّع + استكشاف)
+//   GET /shorts?limit=12&w=topic:score,...&seeds=id,id&chs=channelId,..&bad=channelId,..&exclude=id,id
+// ==========================================================================
+const shortsPoolCache = new MemoryTTLCache(300);
+const SHORTS_TOPICS = ['مضحك', 'معلومات وثقافة', 'رياضة كورة', 'طبخ وصفات', 'حكم ومواعظ', 'علوم وتكنولوجيا', 'سيارات', 'مواقف طريفة', 'حيوانات', 'سفر ومناظر', 'ألعاب', 'تنمية بشرية', 'تاريخ', 'مقالب'];
+const SHORT_BAD_RX = /أغنية|اغنية|أغاني|اغاني|كليب|موسيقى|official (music )?video|music video|lyrics?|vevo|♫|♪|🎵|🎶/i;
+const shAgoDays = (t) => {
+  const s = String(t || '').toLowerCase(); const n = parseFloat((s.match(/\d+(\.\d+)?/) || [1])[0]) || 1;
+  if (/minute|دقيق|second|ثاني/.test(s)) return 0.01; if (/hour|ساع/.test(s)) return n / 24; if (/day|يوم|أيام/.test(s)) return n;
+  if (/week|أسبوع|اسابيع|أسابيع/.test(s)) return n * 7; if (/month|شهر|أشهر/.test(s)) return n * 30; if (/year|سنة|سنوات|عام/.test(s)) return n * 365; return 30;
+};
+const shIsShort = (v) => !v.isLive && v.id && ((v.duration > 0 && v.duration <= 65) || (v.isShort && (!v.duration || v.duration <= 180)));
+async function shortsPool(topic, tag) {
+  const key = 'sp_' + topic;
+  const hit = shortsPoolCache.get(key); if (hit) return hit;
+  return dedupe(key, async () => {
+    let raw = [];
+    try { if (IT_ENABLED && itBreaker.until <= Date.now()) raw = await innertubeSearch(('#shorts ' + topic).trim(), 80, 'EgIYAQ=='); }
+    catch (e) { log.warn(`shorts pool innertube fail (${topic}): ${String(e.message || e).split('\n')[0]}`); }
+    if (raw.length < 8) {
+      try {
+        const out = await runYtDlp(['--flat-playlist', '--dump-json', '--playlist-end', '40', `https://www.youtube.com/results?search_query=${encodeURIComponent(('#shorts ' + topic).trim())}&sp=EgIYAQ%253D%253D`]);
+        raw = out.trim().split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+      } catch (e) { log.warn(`shorts pool yt-dlp fail (${topic}): ${cleanErr(e, 120).split('\n')[0]}`); }
+    }
+    const items = raw.map(r => mapFlatEntry(r)).filter(Boolean).filter(shIsShort).filter(v => !SHORT_BAD_RX.test((v.title || '') + ' ' + (v.author || ''))).map(v => ({ ...v, isShort: true, topic: topic || 'trending' }));
+    shortsPoolCache.set(key, items, 12 * 60 * 1000);
+    return items;
+  });
+}
+async function shortsRelated(seedId) {
+  const key = 'sr_' + seedId; const hit = shortsPoolCache.get(key); if (hit) return hit;
+  return dedupe(key, async () => {
+    let raw = []; try { if (IT_ENABLED && itBreaker.until <= Date.now()) raw = await innertubeRelated(seedId, 50); } catch (e) { log.warn(`shorts related fail: ${String(e.message || e).split('\n')[0]}`); }
+    const items = raw.map(r => mapFlatEntry(r)).filter(Boolean).filter(shIsShort).filter(v => !SHORT_BAD_RX.test(v.title || '')).map(v => ({ ...v, isShort: true, topic: 'related', fromSeed: true }));
+    shortsPoolCache.set(key, items, 15 * 60 * 1000); return items;
+  });
+}
+function shPickTopics(wMap, n) {
+  const entries = Object.entries(wMap).filter(([t, w]) => t && Number.isFinite(w)).sort((a, b) => b[1] - a[1]);
+  const chosen = [];
+  // استغلال: أعلى اهتمامات (عشوائي موزون) — استكشاف: مواضيع جديدة
+  const pos = entries.filter(([, w]) => w > 0);
+  while (chosen.length < Math.ceil(n * 0.6) && pos.length) {
+    const tot = pos.reduce((a, [, w]) => a + w, 0); let r = Math.random() * tot, k = 0;
+    for (; k < pos.length - 1; k++) { r -= pos[k][1]; if (r <= 0) break; }
+    chosen.push(pos.splice(k, 1)[0][0]);
+  }
+  const rest = SHORTS_TOPICS.filter(t => !chosen.includes(t) && !(wMap[t] <= -2));
+  while (chosen.length < n && rest.length) chosen.push(rest.splice(Math.floor(Math.random() * rest.length), 1)[0]);
+  return chosen;
+}
+const csvList = (v, max) => String(v || '').split(',').map(x => x.trim()).filter(Boolean).slice(0, max);
+app.get('/shorts', async (req, res) => {
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 12, 1), 30);
+  const wMap = {}; for (const p of csvList(req.query.w, 20)) { const i = p.lastIndexOf(':'); if (i > 0) { const w = parseFloat(p.slice(i + 1)); if (Number.isFinite(w)) wMap[decodeURIComponent(p.slice(0, i))] = w; } }
+  const seeds = csvList(req.query.seeds, 3).filter(isValidVideoId), liked = new Set(csvList(req.query.chs, 10)), bad = new Set(csvList(req.query.bad, 10)), exclude = new Set(csvList(req.query.exclude, 400));
+  try {
+    const topics = shPickTopics(wMap, 4);
+    const jobs = [...topics.map(t => shortsPool(t)), shortsPool(''), ...seeds.slice(0, 2).map(shortsRelated)];
+    const pools = (await Promise.all(jobs.map(j => j.catch(() => [])))).flat();
+    const byId = new Map();
+    for (const v of pools) { if (!v || exclude.has(v.id)) continue; const o = byId.get(v.id); if (!o || (v.fromSeed && !o.fromSeed)) byId.set(v.id, v); }
+    const maxW = Math.max(1, ...Object.values(wMap).filter(Number.isFinite));
+    const scored = [...byId.values()].map(v => {
+      const pop = Math.log10((v.viewCount || 0) + 10), fresh = 2.2 * Math.exp(-shAgoDays(v.publishedText) / 14);
+      const tw = Number.isFinite(wMap[v.topic]) ? wMap[v.topic] / maxW : 0;
+      let sc = pop * 0.9 + fresh + tw * 2 + (v.fromSeed ? 2.5 : 0) + (liked.has(v.channelId) ? 2 : 0) - (bad.has(v.channelId) ? 4 : 0) + Math.random() * 1.3;
+      return { v, sc };
+    }).sort((a, b) => b.sc - a.sc);
+    // اختيار بتنوّع: مفيش قناة أكتر من 2 في الدفعة، ولا موضوع واحد يسيطر
+    const out = [], perCh = {}, perTopic = {};
+    for (const { v } of scored) {
+      if (out.length >= limit) break; const ch = v.channelId || v.author || v.id;
+      if ((perCh[ch] || 0) >= 2 || (perTopic[v.topic] || 0) >= Math.ceil(limit * 0.5)) continue;
+      perCh[ch] = (perCh[ch] || 0) + 1; perTopic[v.topic] = (perTopic[v.topic] || 0) + 1; out.push(v);
+    }
+    for (const { v } of scored) { if (out.length >= limit) break; if (!out.includes(v)) out.push(v); }
+    for (let k = out.length - 1; k > 0; k--) { if (Math.random() < 0.25) { const j = Math.max(0, k - 1 - Math.floor(Math.random() * 3)); [out[k], out[j]] = [out[j], out[k]]; } }
+    log.success(`✅ Shorts: ${out.length}/${byId.size} (topics: ${topics.join(', ')}${seeds.length ? ' + seeds' : ''})`);
+    res.json({ count: out.length, topics, results: out.map(v => ({ id: v.id, title: v.title, author: v.author, channelId: v.channelId, duration: v.duration, thumbnail: v.thumbnail, viewCount: v.viewCount, publishedText: v.publishedText, isShort: true, topic: v.topic })) });
+  } catch (e) {
+    log.error(`Shorts error: ${e.message}`);
+    res.status(500).json({ error: 'تعذّر جلب الشورتس' });
+  }
+});
+setTimeout(() => { shortsPool('مضحك').then(a => log.info(`🎞️ shorts warm: ${a.length} فيديو قصير (مضحك)`)).catch(e => log.warn('shorts warm failed: ' + String(e.message || e).split('\n')[0])); }, 25000).unref();
+
 app.get('/related', async (req, res) => {
   const { v: videoId } = req.query;
 
