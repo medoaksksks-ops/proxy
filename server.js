@@ -6612,8 +6612,18 @@ setInterval(() => {
 // 🔥 تسخين الكاش: الهوم فيد جاهز قبل ما أول مستخدم يطلبه، ويتجدد في الخلفية
 async function warmCaches() {
   try {
-    await getRecommendedVideos('EG', 40, []);
+    const feed = await getRecommendedVideos('EG', 40, []);
     log.info('🔥 warm: home feed ready');
+    // أول 4 فيديوهات في الهوم: نسخّن معلوماتهم عشان أول ضغطة تفتح فورًا (بس لو السيرفر مش مشغول)
+    const items = Array.isArray(feed) ? feed : ((feed && (feed.results || feed.items || feed.videos)) || []);
+    let warmed = 0;
+    for (const it of items.slice(0, 4)) {
+      const id = it && (it.id || it.videoId);
+      if (!id || !isValidVideoId(String(id)) || infoCache.get(`raw_info_v4_${id}`)) continue;
+      if (ytdlpLimiter.queue.length || ytdlpLimiter.current >= 2 || streamLimiter.queue.length) break;
+      await getVideoInfo(String(id)).then(() => { warmed++; }).catch(() => {});
+    }
+    if (warmed) log.info(`🔥 warm: info جاهزة لـ ${warmed} فيديو من الهوم`);
   } catch (e) { log.warn(`warm failed: ${String(e.message || e).split('\n')[0]}`); }
 }
 setTimeout(() => { warmCaches(); }, 6000).unref();
