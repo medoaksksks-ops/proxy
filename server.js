@@ -2598,7 +2598,9 @@ function itParseCommentsPage(videoId, data, parentId) {
   const fromEntity = (vm, replyTok) => {
     const e = ents[vm.commentKey] || ents[vm.commentId]; if (!e) return null;
     const pr = e.properties || {}, au = e.author || {}, tl = e.toolbar || {};
-    const hearted = !!(tbs[vm.toolbarStateKey || pr.toolbarStateKey] && /HEARTED/i.test(String(tbs[vm.toolbarStateKey || pr.toolbarStateKey].heartState || ''))) || !!tl.heartActiveTooltip;
+    // v13.25: القلب حقيقي بس لو الحالة HEARTED فعلًا (قبل كده كنت بعتمد على نص التلميح وده كان بيطلع على كل التعليقات)
+    const tbSt = tbs[vm.toolbarStateKey || pr.toolbarStateKey] || {};
+    const hearted = /^TOOLBAR_HEART_STATE_HEARTED$/i.test(String(tbSt.heartState || '')) || /^TOOLBAR_HEART_STATE_HEARTED$/i.test(String(tl.heartState || ''));
     const id = pr.commentId || vm.commentId;
     const isReply = (pr.replyLevel || 0) > 0 || String(id).includes('.');
     return {
@@ -2614,7 +2616,7 @@ function itParseCommentsPage(videoId, data, parentId) {
       id, author: itText(r.authorText) || 'مستخدم يوتيوب', authorId: (r.authorEndpoint && r.authorEndpoint.browseEndpoint && r.authorEndpoint.browseEndpoint.browseId) || '',
       authorThumbnail: (r.authorThumbnail && r.authorThumbnail.thumbnails && r.authorThumbnail.thumbnails.length ? r.authorThumbnail.thumbnails[r.authorThumbnail.thumbnails.length - 1].url : ''),
       text: itCmText(r.contentText), likeCount: itViews(itText(r.voteCount) || '0'), replyCount: Number(r.replyCount) || 0,
-      publishedText: itText(r.publishedTimeText), isPinned: !!r.pinnedCommentBadge, isHearted: !!(r.actionButtons && r.actionButtons.commentActionButtonsRenderer && r.actionButtons.commentActionButtonsRenderer.creatorHeart),
+      publishedText: itText(r.publishedTimeText), isPinned: !!r.pinnedCommentBadge, isHearted: !!(r.actionButtons && r.actionButtons.commentActionButtonsRenderer && r.actionButtons.commentActionButtonsRenderer.creatorHeart && r.actionButtons.commentActionButtonsRenderer.creatorHeart.creatorHeartRenderer && r.actionButtons.commentActionButtonsRenderer.creatorHeart.creatorHeartRenderer.isHearted === true),
       isChannelOwner: !!r.authorIsChannelOwner, isReply, parentId: isReply ? (parentId || String(id).split('.')[0]) : ''
     };
   };
@@ -2644,6 +2646,7 @@ function itParseCommentsPage(videoId, data, parentId) {
       }
     }
   }
+  try { if (out.length && !itParseCommentsPage._logged) { itParseCommentsPage._logged = 1; const e0 = Object.values(ents)[0]; log.info(`💬 comments sample: fmt=${Object.keys(ents).length ? 'entity' : 'renderer'} n=${out.length} hearted=${out.filter(c => c.isHearted).length} pinned=${out.filter(c => c.isPinned).length} toolbarKeys=${e0 ? Object.keys(e0.toolbar || {}).join(',') : '-'} tbStates=${Object.values(tbs).slice(0, 3).map(t => t.heartState).join('|')}`); } } catch {}
   if (!out.length) for (const m of itFindAll(data, 'messageRenderer')) { if (/turned off|disabled|معطل|مقفول/i.test(itText(m.text))) disabled = true; }
   return { comments: out, nextCursor: next, total, newestTok, topTok, disabled };
 }
@@ -3454,6 +3457,103 @@ async function getDirectStreamRedirect(req, res, videoId, format = 'best') {
   }
 }
 
+// ==========================================================================
+// v13.26 — مسار فيديو مباشر عبر innertube (عميل ANDROID_VR / IOS)
+// السبب: info الافتراضي (yt-dlp default client) بيرجّع روابط بتتقفل 403 ومفيهوش progressive،
+// فكل تشغيل كان بيستنى yt-dlp ويفشل. هنا بنسأل player مباشرة بعميل مش محتاج PO Token،
+// وبنسجّل الـ User-Agent بتاع نفس العميل لكل رابط (ده اللي بيمنع 403) ونرجّع formats بشكل yt-dlp.
+// ==========================================================================
+const ALT_CLIENTS = [
+  { name: 'android_vr', body: { clientName: 'ANDROID_VR', clientVersion: '1.60.19', deviceMake: 'Oculus', deviceModel: 'Quest 3', androidSdkVersion: 32, osName: 'Android', osVersion: '12L', hl: 'en', gl: 'US' },
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip', cname: '28', cver: '1.60.19' },
+  { name: 'ios', body: { clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82', hl: 'en', gl: 'US' },
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)', cname: '5', cver: '20.10.4' }
+];
+const altCache = new MemoryTTLCache(300);
+function altPlayerCall(cl, videoId, timeout = 6000) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ context: { client: cl.body }, videoId, contentCheckOk: true, racyCheckOk: true });
+    const req = https.request({
+      hostname: 'www.youtube.com', path: '/youtubei/v1/player?prettyPrint=false', method: 'POST', agent: keepAliveAgent, timeout,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'User-Agent': cl.ua,
+        'X-Youtube-Client-Name': cl.cname, 'X-Youtube-Client-Version': cl.cver, 'Origin': 'https://www.youtube.com', 'Accept-Encoding': 'gzip' }
+    }, (r) => {
+      if ((r.statusCode || 0) >= 400) { r.resume(); return reject(new Error(`player HTTP ${r.statusCode}`)); }
+      const s = String(r.headers['content-encoding'] || '').toLowerCase() === 'gzip' ? r.pipe(zlib.createGunzip()) : r;
+      const ch = []; s.on('data', c => ch.push(c));
+      s.on('end', () => { try { resolve(JSON.parse(Buffer.concat(ch).toString('utf8'))); } catch (e) { reject(e); } });
+      s.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('player timeout')));
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+// بيحوّل streamingData لـ formats بشكل yt-dlp (مع تسجيل UA لكل رابط)
+function altParseFormats(j, cl) {
+  const sd = j && j.streamingData; if (!sd) return [];
+  const ok = j.playabilityStatus && j.playabilityStatus.status === 'OK';
+  if (!ok) return [];
+  const out = [];
+  for (const f of [...(sd.formats || []), ...(sd.adaptiveFormats || [])]) {
+    if (!f || typeof f.url !== 'string' || !f.url) continue; // signatureCipher = مش مدعوم هنا
+    const mime = String(f.mimeType || '');
+    const codecs = (mime.match(/codecs="([^"]+)"/) || [])[1] || '';
+    const parts = codecs.split(',').map(s => s.trim()).filter(Boolean);
+    const isVid = /^video\//.test(mime), isAud = /^audio\//.test(mime);
+    let vcodec = 'none', acodec = 'none';
+    if (isVid) { vcodec = parts[0] || 'avc1'; if (parts.length > 1) acodec = parts[1]; }
+    else if (isAud) acodec = parts[0] || 'mp4a.40.2';
+    if (/[?&]c=ANDROID_VR/.test(f.url) === false && false) continue;
+    const url = f.url + (/[?&]ratebypass=/.test(f.url) ? '' : '');
+    rememberFormatHeaders(url, { 'User-Agent': cl.ua });
+    urlMeta.set(url, { ...(urlMeta.peek(url) || {}), cookies: false }, 6 * 3600 * 1000);
+    out.push({
+      format_id: String(f.itag), url, protocol: 'https', ext: /mp4/.test(mime) ? (isAud ? 'm4a' : 'mp4') : 'webm',
+      vcodec, acodec, width: f.width || null, height: f.height || null, fps: f.fps || null,
+      tbr: (f.bitrate || 0) / 1000, abr: isAud ? (f.bitrate || 0) / 1000 : null,
+      filesize: f.contentLength ? Number(f.contentLength) : null, http_headers: { 'User-Agent': cl.ua },
+      __alt: cl.name
+    });
+  }
+  return out;
+}
+async function getAltInfo(videoId) {
+  const key = `alt:${videoId}`;
+  const c = altCache.get(key); if (c) return c;
+  return dedupe(key, async () => {
+    const again = altCache.get(key); if (again) return again;
+    // العملاء بالتوازي — أول واحد يرجّع formats فيها فيديو شغّال هو اللي بنستخدمه
+    const results = await Promise.all(ALT_CLIENTS.map(cl => altPlayerCall(cl, videoId).then(j => ({ cl, j })).catch(e => { log.warn(`alt ${cl.name}: ${String(e.message || e)}`); return null; })));
+    let formats = [], live = false, dur = 0, title = '';
+    for (const r of results) {
+      if (!r) continue;
+      const vd = r.j && r.j.videoDetails;
+      if (vd) { live = live || !!vd.isLive || !!vd.isLiveContent && !!(r.j.streamingData && r.j.streamingData.hlsManifestUrl); dur = dur || Number(vd.lengthSeconds) || 0; title = title || vd.title || ''; }
+      formats = formats.concat(altParseFormats(r.j, r.cl));
+    }
+    const out = { formats, live, duration: dur, title };
+    if (formats.length) altCache.set(key, out, 4 * 60 * 1000);
+    log.info(`alt info ${videoId}: ${formats.length} formats (${[...new Set(formats.map(f => f.__alt))].join(',') || 'none'}) heights=${[...new Set(formats.filter(f => f.height).map(f => f.height))].sort((a, b) => a - b).join(',')}`);
+    return out;
+  });
+}
+// أفضل رابط muxed (صوت+صورة) قريب من الارتفاع المطلوب
+function altMuxedUrls(alt, h = 360) {
+  return (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec !== 'none' && f.height)
+    .sort((a, b) => Math.abs(a.height - h) - Math.abs(b.height - h)).map(f => f.url);
+}
+// زوج فيديو+صوت لارتفاع محدد (mp4/avc + m4a) للدمج بـ ffmpeg
+function altPair(alt, h) {
+  const vids = (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec === 'none' && f.height === h);
+  if (!vids.length) return null;
+  const v = vids.sort((a, b) => (/^avc1/.test(b.vcodec) ? 1 : 0) - (/^avc1/.test(a.vcodec) ? 1 : 0) || (b.tbr || 0) - (a.tbr || 0))[0];
+  const auds = (alt.formats || []).filter(f => f.acodec !== 'none' && f.vcodec === 'none');
+  if (!auds.length) return null;
+  const a = auds.sort((x, y) => (/^mp4a/.test(y.acodec) ? 1 : 0) - (/^mp4a/.test(x.acodec) ? 1 : 0) || (y.abr || 0) - (x.abr || 0))[0];
+  return { vUrl: v.url, aUrl: a.url, height: v.height, audioCodec: a.acodec };
+}
+
 async function getFastStreamUrl(videoId) {
   const key = `fast:${videoId}`;
   const cached = fastStreamCache.get(key);
@@ -3475,6 +3575,12 @@ async function getFastStreamUrl(videoId) {
 
     // لو الميتاداتا الكاملة جاهزة في الكاش → روابط progressive منها فورًا من غير عملية yt-dlp تانية.
     let info = infoCache.get(`raw_info_v4_${videoId}`), infoFailed = false;
+    // v13.26: المسار المباشر الأول (innertube ANDROID_VR/IOS) — من غير انتظار yt-dlp
+    try {
+      const alt = await getAltInfo(videoId);
+      if (alt.live) throw new Error('Live stream: no progressive URL');
+      for (const u of altMuxedUrls(alt, 360).slice(0, 3)) { const ok = await accept(u); if (ok) return ok; }
+    } catch (e) { if (/Live stream/.test(String(e.message))) throw e; }
     if (!info) {
       // الميتاداتا الأول (عمليتين بالتوازي وبتتكاش وبتفيد الجودات/الترجمة بعدين)
       try { info = await getVideoInfo(videoId); } catch (e) { infoFailed = true; }
@@ -3508,6 +3614,16 @@ async function getQualityStreamUrl(videoId, height) {
     const again = streamCache.get(key);
     if (again) return again;
 
+    // v13.26: progressive بنفس الارتفاع من المسار المباشر
+    try {
+      const alt = await getAltInfo(videoId);
+      const m = (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec !== 'none' && Math.abs((f.height || 0) - h) <= 8)[0];
+      if (m && await verifyUrl(m.url)) {
+        const out = { url: m.url, actualHeight: m.height, requestedHeight: h, mode: 'progressive', formatId: m.format_id };
+        streamCache.set(key, out, CACHE_TTL.stream);
+        return out;
+      }
+    } catch {}
     let infoLoaded = false;
     try {
       const info = await getVideoInfo(videoId);
@@ -4821,6 +4937,19 @@ app.get('/video', async (req, res) => {
 
       // 2) دمج video+audio للارتفاع المطلوب (ده اللي بيخلي 144 ≠ 360 ≠ 720)
       if (hasFfmpeg) {
+        // v13.26: زوج فيديو+صوت من المسار المباشر أولًا (روابط مضمونة بنفس UA العميل)
+        try {
+          const alt = await getAltInfo(videoId);
+          const pr = altPair(alt, h);
+          if (pr && await verifyAll([pr.vUrl, pr.aUrl])) {
+            if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: pr.height, mode: 'ffmpeg', resolved: true });
+            res.setHeader('X-Video-Quality', `${pr.height}p`);
+            res.setHeader('X-Requested-Quality', `${h}p`);
+            res.setHeader('X-Stream-Mode', 'ffmpeg');
+            recordPerf('video-quality', Date.now() - requestStartedAt, true);
+            return streamMergedViaFfmpeg(req, res, pr.vUrl, pr.aUrl, videoDuration, /^mp4a/.test(String(pr.audioCodec || '')), { videoId });
+          }
+        } catch (e) { log.warn(`alt merge ${h}p: ${String(e.message || e).split('\n')[0]}`); }
         try {
           const info = await getVideoInfo(videoId);
           if (info.__pending && !getAvailableQualities(info).includes(h)) await waitSettled(info, 10000);
