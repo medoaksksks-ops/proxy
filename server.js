@@ -4877,6 +4877,76 @@ app.get('/api/account-feed', async (req, res) => {
 /**
  * GET /info?v=VIDEO_ID
  */
+// ==========================================================================
+// ⚡ v13.21: ميتاداتا خفيفة من innertube (next) — من غير yt-dlp ولا عملية جديدة (~0.5ث)
+//   بتستخدم في: /meta (عدّادات الكروت) + رد أولي سريع لـ /info لحد ما yt-dlp يخلّص
+// ==========================================================================
+const itMetaCache = new MemoryTTLCache(400);
+function itParseMeta(videoId, data) {
+  const first = (k) => itFindAll(data, k)[0];
+  const prim = first('videoPrimaryInfoRenderer') || {};
+  const sec = first('videoSecondaryInfoRenderer') || {};
+  const owner = (sec.owner && sec.owner.videoOwnerRenderer) || first('videoOwnerRenderer') || {};
+  const title = itText(prim.title) || itText(first('videoPrimaryInfoRenderer') && first('videoPrimaryInfoRenderer').title);
+  if (!title) return null;
+  const vr = prim.viewCount && prim.viewCount.videoViewCountRenderer || {};
+  const isLive = !!vr.isLive;
+  const viewsTxt = itText(vr.originalViewCount ? { simpleText: vr.originalViewCount } : vr.viewCount);
+  const viewCount = vr.originalViewCount ? (parseInt(vr.originalViewCount, 10) || 0) : itViews(viewsTxt);
+  let likeCount = null;
+  for (const b of itFindAll(data, 'buttonViewModel')) {
+    const t = String((b && (b.accessibilityText || b.accessibilityLabel)) || '');
+    const m = t.match(/like this video along with ([\d,\.]+)/i) || t.match(/([\d,\.]+)\s+other people/i);
+    if (m) { likeCount = parseInt(m[1].replace(/[,\.]/g, ''), 10) || 0; break; }
+  }
+  if (likeCount == null) {
+    const lb = itFindAll(data, 'likeButtonViewModel')[0];
+    const t = lb ? itText(itFindAll(lb, 'buttonViewModel')[0] && itFindAll(lb, 'buttonViewModel')[0].title) : '';
+    if (t) likeCount = itViews(t);
+  }
+  const ch = first('commentsEntryPointHeaderRenderer');
+  const cTxt = ch ? itText(ch.commentCount) : '';
+  const commentCount = cTxt ? itViews(cTxt) : null;
+  const subs = itViews(itText(owner.subscriberCountText));
+  const be = owner.navigationEndpoint && owner.navigationEndpoint.browseEndpoint;
+  const author = itText(owner.title);
+  const channelId = (be && be.browseId) || '';
+  const desc = (sec.attributedDescription && sec.attributedDescription.content) || itText(sec.description) || '';
+  const dateTxt = itText(prim.dateText);
+  const dp = Date.parse(dateTxt.replace(/^(Premiered|Streamed live on|Started streaming on)\s+/i, ''));
+  const avatar = owner.thumbnail && owner.thumbnail.thumbnails && owner.thumbnail.thumbnails.length ? owner.thumbnail.thumbnails[owner.thumbnail.thumbnails.length - 1].url : '';
+  return {
+    id: videoId, title, fulltitle: title, author: author || 'Unknown', channelId,
+    channelUrl: channelId ? `https://www.youtube.com/channel/${channelId}` : null,
+    channelFollowerCount: subs || null, channelAvatar: avatar || undefined,
+    description: desc, descriptionHtml: desc ? String(desc).replace(/\n/g, '<br>') : '',
+    viewCount, likeCount: likeCount == null ? 0 : likeCount, commentCount,
+    publishedAt: Number.isNaN(dp) ? null : new Date(dp).toISOString(),
+    isLive, liveStatus: isLive ? 'is_live' : null, duration: 0
+  };
+}
+async function getFastMeta(videoId) {
+  const key = 'meta_' + videoId;
+  const hit = itMetaCache.get(key); if (hit) return hit;
+  if (!IT_ENABLED || itBreaker.until > Date.now()) return null;
+  return dedupe('fastmeta:' + videoId, async () => {
+    const again = itMetaCache.get(key); if (again) return again;
+    try {
+      const m = itParseMeta(videoId, await innertubeCall('next', { videoId }, 4000));
+      if (m) itMetaCache.set(key, m, 10 * 60 * 1000);
+      return m;
+    } catch (e) { log.warn(`fast meta fail ${videoId}: ${String(e.message || e).split('\n')[0]}`); return null; }
+  });
+}
+app.get('/meta', async (req, res) => {
+  const videoId = String(req.query.v || '');
+  if (!isValidVideoId(videoId)) return res.status(400).json({ error: 'Video ID غير صحيح' });
+  const m = await getFastMeta(videoId);
+  if (!m) return res.status(503).json({ error: 'الميتاداتا مش متاحة دلوقتي', retryable: true });
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json(m);
+});
+
 app.get('/info', async (req, res) => {
   const videoId = req.query.v;
 
@@ -4897,7 +4967,22 @@ app.get('/info', async (req, res) => {
 
   try {
     log.info(`📥 Fetching info: ${videoId}`);
-    const info = await getVideoInfo(videoId);
+    // v13.21: رد أولي سريع (عنوان/وصف/مشاهدات/قناة) من innertube لو yt-dlp اتأخر أكتر من 1.8ث — النسخة الكاملة بتيجي بـ ?wait=1
+    let info;
+    if (!['1', 'true'].includes(String(req.query.wait || ''))) {
+      const full = getVideoInfo(videoId); full.catch(() => {});
+      const fastP = getFastMeta(videoId);
+      const first = await Promise.race([full.then(i => ({ full: i }), () => ({ err: 1 })), new Promise(r => setTimeout(() => r({ late: 1 }), 1800))]);
+      if (first.full) info = first.full;
+      else if (first.late) {
+        const m = await fastP;
+        if (m) {
+          log.info(`⚡ Partial info (innertube): ${videoId}`);
+          return res.json({ ...m, partial: true, thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, subtitles: {}, subtitleLanguages: [], subtitlesPending: true, availableHeights: [], formatsCount: 0, chapters: [], hasChapters: false, categories: [], tags: [], links: { watch: `/video?v=${videoId}`, quick: `/video/quick?v=${videoId}`, qualities: `/video/qualities?v=${videoId}`, comments: `/comments?v=${videoId}`, related: `/related?v=${videoId}`, captions: `/captions?v=${videoId}` } });
+        }
+      }
+    }
+    if (!info) info = await getVideoInfo(videoId);
 
     const chapters = (info.chapters || []).map(c => ({
       title: c.title || '',
