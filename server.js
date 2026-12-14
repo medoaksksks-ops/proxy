@@ -1710,11 +1710,14 @@ async function getRelatedVideos(videoId, limit = 10) {
       const stdout = await runYtDlp(['--dump-json','--flat-playlist','--yes-playlist','--playlist-end',String(Math.max(limit * 3, 20)),`https://www.youtube.com/watch?v=${videoId}&list=RD${videoId}`]);
       sources.push(parseFlatItems(stdout, videoId));
     } catch (e) { log.warn(`Related RD failed: ${e.message}`); }
-    if (sources.flat().length < limit) {
-      // العنوان مطلوب بس لو المقترحات المباشرة مكفتش (قبل كده كنا بنستنى ميتاداتا الفيديو كاملة الأول)
-      try { title = String((await getVideoInfo(videoId)).title || '').replace(/[|]/g, ' ').trim(); } catch {}
+    // v13.21: مقترحات الـ Mix (~25 فيديو) كافية → مفيش داعي نستنى info (4-8ث) ونعمل بحث تاني قبل ما نرد
+    const enough = Math.min(limit, 20);
+    if (sources.flat().length < enough) {
+      // العنوان من الكاش لو موجود، وإلا نستنى info بس لو معندناش حاجة تتعرض
+      const cachedInfo = infoCache.get(`raw_info_v4_${videoId}`);
+      try { title = String((cachedInfo || (sources.flat().length ? null : await getVideoInfo(videoId)))?.title || '').replace(/[|]/g, ' ').trim(); } catch {}
     }
-    if (sources.flat().length < limit && title) {
+    if (sources.flat().length < enough && title) {
       try { sources.push(await searchVideos(title, Math.max(limit * 3, 20))); } catch (e) { log.warn(`Related title search failed: ${e.message}`); }
     }
     const seen = new Set([videoId]); const final = [];
@@ -5049,7 +5052,9 @@ app.get('/video/qualities', async (req, res) => {
 
   try {
     const info = await getVideoInfo(videoId);
-    await waitSettled(info, 7000);   // عشان الجودات العالية (1080/4K) تظهر في القايمة
+    // v13.21: مفيش داعي نستنى الخطة التانية لو الأولى جابت جودات أعلى من 360 (التانية بترجّع 360 بس) → القايمة تطلع على طول
+    const topH = Math.max(0, ...(info.formats || []).filter(f => f && f.vcodec && f.vcodec !== 'none').map(f => Number(f.height) || 0));
+    await waitSettled(info, topH > 360 ? 0 : 2500);
 
     // بث مباشر: الجودات الحقيقية من variants الـ HLS
     if (isLiveInfo(info)) {
