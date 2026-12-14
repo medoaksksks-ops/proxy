@@ -2533,7 +2533,7 @@ app.get('/shorts', async (req, res) => {
     res.status(500).json({ error: 'تعذّر جلب الشورتس' });
   }
 });
-setTimeout(() => { shortsPool('مضحك').then(a => log.info(`🎞️ shorts warm: ${a.length} فيديو قصير (مضحك)`)).catch(e => log.warn('shorts warm failed: ' + String(e.message || e).split('\n')[0])); }, 25000).unref();
+/* شورتس: التسخين اتشال (الموقع مبقاش بيستخدم الشورتس) */
 
 app.get('/related', async (req, res) => {
   const { v: videoId } = req.query;
