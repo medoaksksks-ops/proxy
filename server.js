@@ -2566,6 +2566,127 @@ app.get('/related', async (req, res) => {
  * GET /comments?v=VIDEO_ID&limit=50
  * تعليقات حقيقية من يوتيوب (Top comments)
  */
+// ==========================================================================
+// 💬 v13.24: تعليقات سريعة من innertube (من غير yt-dlp): ترتيب (الأعلى/الأحدث) + صفحات (cursor)
+//    + الردود + التعليق المثبّت + قلب صاحب القناة + تعليقات صاحب القناة. yt-dlp بقى احتياطي بس.
+// ==========================================================================
+const itCmCache = new MemoryTTLCache(600);
+const itCmTok = new MemoryTTLCache(400);      // videoId → { token } (توكن أول صفحة تعليقات)
+const itReplyTok = new MemoryTTLCache(4000);  // videoId:commentId → token ردود التعليق
+
+function itCmTokenFromNext(data) {
+  for (const sec of itFindAll(data, 'itemSectionRenderer')) {
+    if (!sec || sec.sectionIdentifier !== 'comment-item-section') continue;
+    const tok = itFindAll(sec, 'continuationCommand')[0];
+    if (tok && tok.token) return { token: tok.token };
+    if (itFindAll(sec, 'messageRenderer').length) return { disabled: true };
+  }
+  const panel = (data.engagementPanels || []).find(p => p && p.engagementPanelSectionListRenderer && p.engagementPanelSectionListRenderer.panelIdentifier === 'engagement-panel-comments-section');
+  if (panel) { const t = itFindAll(panel, 'continuationCommand')[0]; if (t && t.token) return { token: t.token }; }
+  return null;
+}
+function itCmText(o) { return String(itText(o) || '').replace(/​/g, ''); }
+function itCmCountOf(v) { const t = String(itText(v) || ''); const m = t.match(/(\d[\d.,]*)\s*([KMBkmb])?(?![A-Za-z])/); return m ? itViews(m[1] + (m[2] || '')) : 0; }
+function itParseCommentsPage(videoId, data, parentId) {
+  const out = []; let next = null, total = null, newestTok = null, topTok = null, disabled = false;
+  const ents = {}, tbs = {};
+  for (const m of ((data.frameworkUpdates || {}).entityBatchUpdate || {}).mutations || []) {
+    const p = m && m.payload; if (!p) continue;
+    if (p.commentEntityPayload) ents[p.commentEntityPayload.key || (p.commentEntityPayload.properties || {}).commentId] = p.commentEntityPayload;
+    if (p.engagementToolbarStateEntityPayload) tbs[p.engagementToolbarStateEntityPayload.key] = p.engagementToolbarStateEntityPayload;
+  }
+  const fromEntity = (vm, replyTok) => {
+    const e = ents[vm.commentKey] || ents[vm.commentId]; if (!e) return null;
+    const pr = e.properties || {}, au = e.author || {}, tl = e.toolbar || {};
+    const hearted = !!(tbs[vm.toolbarStateKey || pr.toolbarStateKey] && /HEARTED/i.test(String(tbs[vm.toolbarStateKey || pr.toolbarStateKey].heartState || ''))) || !!tl.heartActiveTooltip;
+    const id = pr.commentId || vm.commentId;
+    const isReply = (pr.replyLevel || 0) > 0 || String(id).includes('.');
+    return {
+      id, author: String(au.displayName || '').replace(/^@/, '@') || 'مستخدم يوتيوب', authorId: au.channelId || '', authorThumbnail: au.avatarThumbnailUrl || (e.avatar && e.avatar.image && e.avatar.image.sources && e.avatar.image.sources[0] && e.avatar.image.sources[0].url) || '',
+      text: itCmText(pr.content), likeCount: itViews(tl.likeCountNotliked || tl.likeCountLiked || '0'), replyCount: parseInt(String(tl.replyCount || '0').replace(/\D/g, ''), 10) || 0,
+      publishedText: pr.publishedTime || '', isPinned: !!vm.pinnedText, isHearted: hearted, isChannelOwner: !!au.isCreator, isReply, parentId: isReply ? (parentId || String(id).split('.')[0]) : ''
+    };
+  };
+  const fromRenderer = (r) => {
+    if (!r) return null; const id = r.commentId;
+    const isReply = String(id).includes('.');
+    return {
+      id, author: itText(r.authorText) || 'مستخدم يوتيوب', authorId: (r.authorEndpoint && r.authorEndpoint.browseEndpoint && r.authorEndpoint.browseEndpoint.browseId) || '',
+      authorThumbnail: (r.authorThumbnail && r.authorThumbnail.thumbnails && r.authorThumbnail.thumbnails.length ? r.authorThumbnail.thumbnails[r.authorThumbnail.thumbnails.length - 1].url : ''),
+      text: itCmText(r.contentText), likeCount: itViews(itText(r.voteCount) || '0'), replyCount: Number(r.replyCount) || 0,
+      publishedText: itText(r.publishedTimeText), isPinned: !!r.pinnedCommentBadge, isHearted: !!(r.actionButtons && r.actionButtons.commentActionButtonsRenderer && r.actionButtons.commentActionButtonsRenderer.creatorHeart),
+      isChannelOwner: !!r.authorIsChannelOwner, isReply, parentId: isReply ? (parentId || String(id).split('.')[0]) : ''
+    };
+  };
+  const tokenOf = (node) => { const t = itFindAll(node, 'continuationCommand')[0]; return t && t.token ? t.token : null; };
+  const pushThread = (th) => {
+    let c = null, vm = th.commentViewModel && (th.commentViewModel.commentViewModel || th.commentViewModel);
+    if (vm && (vm.commentKey || vm.commentId)) c = fromEntity(vm);
+    else if (th.comment && th.comment.commentRenderer) c = fromRenderer(th.comment.commentRenderer);
+    if (!c || !c.id) return;
+    const rt = th.replies ? tokenOf(th.replies) : null;
+    if (rt) { itReplyTok.set(`${videoId}:${c.id}`, rt, 30 * 60 * 1000); if (!c.replyCount) c.replyCount = 1; }
+    out.push(c);
+  };
+  const actions = data.onResponseReceivedEndpoints || [];
+  for (const a of actions) {
+    const cmd = a.reloadContinuationItemsCommand || a.appendContinuationItemsAction; if (!cmd) continue;
+    for (const it of cmd.continuationItems || []) {
+      if (it.commentThreadRenderer) pushThread(it.commentThreadRenderer);
+      else if (it.commentViewModel) { const vm = it.commentViewModel.commentViewModel || it.commentViewModel; const c = fromEntity(vm); if (c && c.id) out.push(c); }
+      else if (it.commentRenderer) { const c = fromRenderer(it.commentRenderer); if (c && c.id) out.push(c); }
+      else if (it.continuationItemRenderer) { const t = tokenOf(it.continuationItemRenderer); if (t) next = t; }
+      else if (it.commentsHeaderRenderer) {
+        const h = it.commentsHeaderRenderer; total = itCmCountOf(h.countText) || itCmCountOf(h.commentsCount) || total;
+        const items = itFindAll(h, 'subMenuItems')[0] || [];
+        const tok = (i) => { const x = items[i]; return x && tokenOf(x); };
+        topTok = tok(0); newestTok = tok(1);
+      }
+    }
+  }
+  if (!out.length) for (const m of itFindAll(data, 'messageRenderer')) { if (/turned off|disabled|معطل|مقفول/i.test(itText(m.text))) disabled = true; }
+  return { comments: out, nextCursor: next, total, newestTok, topTok, disabled };
+}
+async function itCommentsPage(videoId, token) {
+  const key = 'itcm:' + token.slice(-40) + token.length;
+  const hit = itCmCache.get(key); if (hit) return hit;
+  const r = itParseCommentsPage(videoId, await innertubeCall('next', { continuation: token }, 7000));
+  if (r.comments.length || r.disabled) itCmCache.set(key, r, 10 * 60 * 1000);
+  return r;
+}
+async function itCommentsFirstToken(videoId) {
+  const hit = itCmTok.get(videoId); if (hit) return hit;
+  const r = itCmTokenFromNext(await innertubeCall('next', { videoId }, 5000));
+  if (r) itCmTok.set(videoId, r, 15 * 60 * 1000);
+  return r;
+}
+async function itComments(videoId, sort, cursor) {
+  if (cursor) { const r = await itCommentsPage(videoId, cursor); return { ...r, sort }; }
+  const first = await itCommentsFirstToken(videoId);
+  if (!first) return null;
+  if (first.disabled) return { comments: [], nextCursor: null, total: 0, disabled: true, sort };
+  let page = await itCommentsPage(videoId, first.token);
+  if (sort === 'new' && page.newestTok) page = await itCommentsPage(videoId, page.newestTok);
+  return { ...page, sort };
+}
+
+app.get('/comments/replies', async (req, res) => {
+  const videoId = String(req.query.v || ''), cid = String(req.query.c || req.query.id || '').slice(0, 80);
+  if (!isValidVideoId(videoId) || !cid) return res.status(400).json({ error: 'الفيديو أو التعليق مش محدد' });
+  const token = String(req.query.cursor || '') || itReplyTok.get(`${videoId}:${cid}`);
+  if (!token) return res.status(404).json({ error: 'الردود دي مش متاحة دلوقتي، افتح التعليقات تاني وجرّب', retryable: true });
+  try {
+    const key = 'itrp:' + token.slice(-40) + token.length;
+    let r = itCmCache.get(key);
+    if (!r) { r = itParseCommentsPage(videoId, await innertubeCall('next', { continuation: token }, 7000), cid); if (r.comments.length) itCmCache.set(key, r, 10 * 60 * 1000); }
+    res.set('Cache-Control', 'public, max-age=120');
+    res.json({ id: videoId, parent: cid, count: r.comments.length, replies: r.comments.map(c => ({ ...c, isReply: true, parentId: cid })), nextCursor: r.nextCursor || null });
+  } catch (e) {
+    log.warn(`replies fail ${videoId}/${cid}: ${String(e.message || e).split('\n')[0]}`);
+    res.status(502).json({ error: 'تعذّر جلب الردود', retryable: true });
+  }
+});
+
 app.get('/comments', async (req, res) => {
   const videoId = String(req.query.v || '');
   if (!videoId || !isValidVideoId(videoId)) {
@@ -2575,6 +2696,18 @@ app.get('/comments', async (req, res) => {
     });
   }
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
+  // v13.24: المسار السريع (innertube) — لو فشل أو رجّع فاضي نكمّل بـ yt-dlp زي الأول
+  if (IT_ENABLED && itBreaker.until <= Date.now()) {
+    const sort = ['new', 'newest', 'latest'].includes(String(req.query.sort || '').toLowerCase()) ? 'new' : 'top';
+    try {
+      const r = await dedupe(`itcomments:${videoId}:${sort}:${String(req.query.cursor || '').slice(-30)}`, () => itComments(videoId, sort, String(req.query.cursor || '')));
+      if (r && (r.comments.length || r.disabled)) {
+        res.set('Cache-Control', 'public, max-age=60');
+        return res.json({ id: videoId, count: r.comments.length, comments: r.comments, nextCursor: r.nextCursor || null, total: r.total || undefined, sort: r.sort, disabled: r.disabled || undefined, source: 'innertube' });
+      }
+    } catch (e) { log.warn(`fast comments fail ${videoId}: ${String(e.message || e).split('\n')[0]}`); }
+    if (req.query.cursor) return res.status(502).json({ error: 'تعذّر تحميل باقي التعليقات', retryable: true });
+  }
   const key = `comments_v2:${videoId}`;
   const cached = infoCache.get(key);
   // لو عندنا كاش بعدد أكبر أو مساوي نرد منه فورًا
@@ -2915,7 +3048,7 @@ app.get('/audio-tracks', async (req, res) => {
   if (cached) return res.json(cached);
   try {
     const info = await getVideoInfo(videoId);
-    await waitSettled(info, 12000);   // الدبلجات بتيجي من الخطة التانية (قبل كده 4ث كانت بتطلّع قايمة ناقصة)
+    await waitSettled(info, 3500);   // v13.24: مبقاش بيستنى 12ث — بيرد بسرعة بالمتاح (pending) والموقع بيجدّد بعد ثواني لو فيه دبلجات
     const formats = Array.isArray(info.formats) ? info.formats : [];
     const audioOnly = formats.filter(f =>
       f && f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none') && !isManifestFormat(f)
@@ -2968,9 +3101,10 @@ app.get('/audio-tracks', async (req, res) => {
       bestByLanguage: Object.fromEntries(
         Object.entries(byLanguage).map(([lang, list]) => [lang, list[0]])
       ),
-      defaultPlay: `/video?v=${videoId}&quality=audio`
+      defaultPlay: `/video?v=${videoId}&quality=audio`,
+      pending: !!info.__pending
     };
-    infoCache.set(key, out, info.__pending ? 20 * 1000 : CACHE_TTL.info);
+    infoCache.set(key, out, info.__pending ? 15 * 1000 : CACHE_TTL.info);
     res.json(out);
   } catch (e) {
     reportRouteError(req, res, 'audio', e);
@@ -4590,6 +4724,13 @@ app.get('/video/refresh', async (req, res) => {
 app.get('/video', async (req, res) => {
   const requestStartedAt = Date.now();
   const { v: videoId, format = 'best', quality } = req.query;
+  // v13.24: تنزيل مباشر عبر مدير تحميلات المتصفح (?download=1&name=العنوان)
+  if (['1', 'true'].includes(String(req.query.download || '')) && videoId && isValidVideoId(videoId)) {
+    const isAud = String(quality || '') === 'audio' || ['1', 'true'].includes(String(req.query.audio || ''));
+    const base = sanitizeFilename(String(req.query.name || '').slice(0, 120) || videoId) || videoId;
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(base + (isAud ? '.m4a' : '.mp4'))}`);
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Range');
+  }
 
   if (!videoId || !isValidVideoId(videoId)) {
     return res.status(400).json({
@@ -4932,7 +5073,9 @@ async function getFastMeta(videoId) {
   return dedupe('fastmeta:' + videoId, async () => {
     const again = itMetaCache.get(key); if (again) return again;
     try {
-      const m = itParseMeta(videoId, await innertubeCall('next', { videoId }, 4000));
+      const nd = await innertubeCall('next', { videoId }, 4000);
+      try { const ct = itCmTokenFromNext(nd); if (ct) itCmTok.set(videoId, ct, 15 * 60 * 1000); } catch {}
+      const m = itParseMeta(videoId, nd);
       if (m) itMetaCache.set(key, m, 10 * 60 * 1000);
       return m;
     } catch (e) { log.warn(`fast meta fail ${videoId}: ${String(e.message || e).split('\n')[0]}`); return null; }
