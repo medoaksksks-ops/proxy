@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.10.0-ALT-AUDIO';
+const SERVER_VERSION = '13.10.1-ALT-DIAG';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3054,7 +3054,7 @@ app.get('/audio-tracks', async (req, res) => {
     try {
       const alt = await getAltInfo(videoId);
       const af = altAudioFormats(alt).filter(f => f.__atid);
-      if (af.length) {
+      if (af.length && await altVerify(af.slice().sort(altAudioSort)[0].url)) {
         const tracks = af.slice().sort(altAudioSort).map(f => ({
           formatId: f.format_id, language: f.language, languagePreference: f.__adefault ? 10 : 0, isOriginal: f.__adefault,
           codec: f.acodec, ext: f.ext, bitrate: f.abr || f.tbr || null, sampleRate: null, channels: null, note: f.__atname || null,
@@ -3554,6 +3554,7 @@ async function altVerify(url) {
   try {
     const r = await probeOnce(url, buildUpstreamHeaders(url, { withCookies: false }), 0, `bytes=${off}-${off + 1}`);
     const ok = r.status === 200 || r.status === 206;
+    if (!ok) log.warn(`alt deep-probe ${r.status} client=${(String(url).match(/[?&]c=([A-Z_]+)/) || [])[1] || '?'} off=${off} pot=${/[?&]pot=/.test(url)} itag=${(String(url).match(/[?&]itag=(\d+)/) || [])[1] || '?'}`);
     urlMeta.set(url, { ...(urlMeta.peek(url) || {}), deepOk: ok, deepBad: !ok, deepAt: Date.now(), cookies: false }, 6 * 3600 * 1000);
     return ok;
   } catch { return true; }
