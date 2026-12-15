@@ -3472,7 +3472,8 @@ const ALT_CLIENTS = [
 const altCache = new MemoryTTLCache(300);
 function altPlayerCall(cl, videoId, timeout = 6000) {
   return new Promise((resolve, reject) => {
-    const payload = JSON.stringify({ context: { client: cl.body }, videoId, contentCheckOk: true, racyCheckOk: true });
+    const vdata = (typeof poManager !== 'undefined' && poManager.visitorData) ? poManager.visitorData : '';
+    const payload = JSON.stringify({ context: { client: vdata ? { ...cl.body, visitorData: vdata } : cl.body }, videoId, contentCheckOk: true, racyCheckOk: true });
     const req = https.request({
       hostname: 'www.youtube.com', path: '/youtubei/v1/player?prettyPrint=false', method: 'POST', agent: keepAliveAgent, timeout,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'User-Agent': cl.ua,
@@ -3505,7 +3506,8 @@ function altParseFormats(j, cl) {
     if (isVid) { vcodec = parts[0] || 'avc1'; if (parts.length > 1) acodec = parts[1]; }
     else if (isAud) acodec = parts[0] || 'mp4a.40.2';
     if (/[?&]c=ANDROID_VR/.test(f.url) === false && false) continue;
-    const url = f.url + (/[?&]ratebypass=/.test(f.url) ? '' : '');
+    const pot = (typeof poManager !== 'undefined' && poManager.token) ? String(poManager.token) : '';
+    const url = f.url + (pot && !/[?&]pot=/.test(f.url) ? `&pot=${encodeURIComponent(pot)}` : '');
     rememberFormatHeaders(url, { 'User-Agent': cl.ua });
     urlMeta.set(url, { ...(urlMeta.peek(url) || {}), cookies: false }, 6 * 3600 * 1000);
     out.push({
@@ -3517,6 +3519,21 @@ function altParseFormats(j, cl) {
     });
   }
   return out;
+}
+// probe عميق: أول بايتات بتعدّي حتى من غير PO Token، لكن بعد ~1MB بيرجع 403 — فبنجرّب بعد أول ميجا
+async function altVerify(url) {
+  if (!url) return false;
+  const meta = urlMeta.peek(url) || {};
+  if (meta.deepOk && Date.now() - (meta.deepAt || 0) < 20 * 60 * 1000) return true;
+  if (meta.deepBad && Date.now() - (meta.deepAt || 0) < 2 * 60 * 1000) return false;
+  const clen = Number((String(url).match(/[?&]clen=(\d+)/) || [])[1]) || 0;
+  const off = clen > 4000000 ? 3000000 : 0;
+  try {
+    const r = await probeOnce(url, buildUpstreamHeaders(url, { withCookies: false }), 0, `bytes=${off}-${off + 1}`);
+    const ok = r.status === 200 || r.status === 206;
+    urlMeta.set(url, { ...(urlMeta.peek(url) || {}), deepOk: ok, deepBad: !ok, deepAt: Date.now(), cookies: false }, 6 * 3600 * 1000);
+    return ok;
+  } catch { return true; }
 }
 async function getAltInfo(videoId) {
   const key = `alt:${videoId}`;
@@ -3579,7 +3596,7 @@ async function getFastStreamUrl(videoId) {
     try {
       const alt = await getAltInfo(videoId);
       if (alt.live) throw new Error('Live stream: no progressive URL');
-      for (const u of altMuxedUrls(alt, 360).slice(0, 3)) { const ok = await accept(u); if (ok) return ok; }
+      for (const u of altMuxedUrls(alt, 360).slice(0, 3)) { if (!(await altVerify(u))) continue; const ok = await accept(u); if (ok) return ok; }
     } catch (e) { if (/Live stream/.test(String(e.message))) throw e; }
     if (!info) {
       // الميتاداتا الأول (عمليتين بالتوازي وبتتكاش وبتفيد الجودات/الترجمة بعدين)
@@ -3618,7 +3635,7 @@ async function getQualityStreamUrl(videoId, height) {
     try {
       const alt = await getAltInfo(videoId);
       const m = (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec !== 'none' && Math.abs((f.height || 0) - h) <= 8)[0];
-      if (m && await verifyUrl(m.url)) {
+      if (m && await altVerify(m.url) && await verifyUrl(m.url)) {
         const out = { url: m.url, actualHeight: m.height, requestedHeight: h, mode: 'progressive', formatId: m.format_id };
         streamCache.set(key, out, CACHE_TTL.stream);
         return out;
@@ -3731,14 +3748,14 @@ function buildUpstreamHeaders(url, { withCookies } = {}) {
   if (useCookies && /googlevideo\.com$/i.test(host)) { const ck = buildYoutubeCookieHeader(); if (ck) h.cookie = ck; }
   return h;
 }
-function probeOnce(url, headers, hop = 0) {
+function probeOnce(url, headers, hop = 0, range = 'bytes=0-1') {
   return new Promise((resolve, reject) => {
     let target; try { target = new URL(url); } catch (e) { return reject(e); }
-    const req = https.get(target, { headers: { ...headers, range: 'bytes=0-1' }, timeout: 7000, agent: keepAliveAgent }, (r) => {
+    const req = https.get(target, { headers: { ...headers, range }, timeout: 7000, agent: keepAliveAgent }, (r) => {
       const code = Number(r.statusCode || 0);
       if ([301, 302, 303, 307, 308].includes(code) && r.headers.location && hop < 4) {
         r.resume();
-        return resolve(probeOnce(new URL(r.headers.location, target).toString(), headers, hop + 1));
+        return resolve(probeOnce(new URL(r.headers.location, target).toString(), headers, hop + 1, range));
       }
       if (code === 206) r.resume(); else r.destroy();
       resolve({ status: code });
@@ -4941,7 +4958,7 @@ app.get('/video', async (req, res) => {
         try {
           const alt = await getAltInfo(videoId);
           const pr = altPair(alt, h);
-          if (pr && await verifyAll([pr.vUrl, pr.aUrl])) {
+          if (pr && (await Promise.all([altVerify(pr.vUrl), altVerify(pr.aUrl)])).every(Boolean)) {
             if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: pr.height, mode: 'ffmpeg', resolved: true });
             res.setHeader('X-Video-Quality', `${pr.height}p`);
             res.setHeader('X-Requested-Quality', `${h}p`);
