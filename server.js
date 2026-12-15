@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.10.2-ALT-OFF';
+const SERVER_VERSION = '13.11.0-QUICK-MERGE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3640,7 +3640,24 @@ function altPair(alt, h) {
   return { vUrl: v.url, aUrl: a.url, height: v.height, audioCodec: a.acodec };
 }
 
-async function getFastStreamUrl(videoId) {
+// تحقق مسبق من روابط 360p (فيديو+صوت أو progressive) أول ما الميتاداتا تجهز → verifyUrl بيكاشّها 20 دقيقة والتشغيل بيعدّي عليها فورًا
+const prewarmSeen = new MemoryTTLCache(300);
+function prewarmPlayback(videoId) {
+  if (prewarmSeen.get(videoId)) return; prewarmSeen.set(videoId, 1, 5 * 60 * 1000);
+  getVideoInfo(videoId).then(async (info) => {
+    if (!info || isLiveInfo(info)) return;
+    const urls = progressiveCandidates(info).slice(0, 1);
+    try {
+      const sel = chooseQualityFormats(info, 360);
+      for (const id of [sel && sel.videoFormatId, sel && sel.audioFormatId]) {
+        const u = usableDirectUrl((info.formats || []).find(f => String(f.format_id) === String(id)));
+        if (u) urls.push(u);
+      }
+    } catch {}
+    await Promise.all(urls.map(u => verifyUrl(u).catch(() => false)));
+  }).catch(() => {});
+}
+async function getFastStreamUrl(videoId, opts = {}) {
   const key = `fast:${videoId}`;
   const cached = fastStreamCache.get(key);
   if (cached) return typeof cached === 'string' ? cached : cached.url;
@@ -3674,6 +3691,8 @@ async function getFastStreamUrl(videoId) {
     if (info) {
       for (const u of progressiveCandidates(info)) { const ok = await accept(u); if (ok) return ok; }
       if (isLiveInfo(info)) throw new Error('Live stream: no progressive URL');
+      // v13.27: الميتاداتا كاملة ومفيهاش progressive شغال → مفيش داعي نشغّل yt-dlp تاني (كان بياخد 5-14 ثانية وبيفشل 403)؛ الدمج أسرع
+      if (opts.noRerun && Array.isArray(info.formats) && info.formats.length) { const e = new Error('NO_PROGRESSIVE'); e.noProgressive = true; throw e; }
     }
 
     // مفيش progressive شغال في الميتاداتا: بنسأل yt-dlp من جديد ونجرّب client/كوكيز مختلف لحد ما نلاقي رابط يوتيوب بيقبله
@@ -4898,7 +4917,15 @@ app.get('/video/quick', async (req, res) => {
     const wantDirect = ['1', 'true', 'yes'].includes(String(req.query.direct || '').toLowerCase());
     if (wantDirect) return getDirectStreamRedirect(req, res, videoId);
 
-    const url = await getFastStreamUrl(videoId);
+    let url;
+    try { url = await getFastStreamUrl(videoId, { noRerun: true }); }
+    catch (e) {
+      if (!e.noProgressive) throw e;
+      // مفيش progressive: نكمّل بنفس الطلب على مسار الجودات (دمج فيديو+صوت 360p) بدل رحلة فشل + محاولة تانية من العميل
+      const u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', '360'); u.pathname = '/video';
+      req.url = u.pathname + u.search; req.originalUrl = req.url;
+      return app.handle(req, res, () => res.status(502).json({ error: 'تعذّر تشغيل الفيديو بسرعة', retryable: true }));
+    }
     res.setHeader('X-Stream-Mode', 'proxy-fast');
     res.setHeader('X-Video-Quality', '360p');
     return streamFromUpstream(req, res, url, 0, 0, { onForbidden: async () => { forgetVideo(videoId); return getFastStreamUrl(videoId); } });
@@ -5338,7 +5365,7 @@ app.get('/info', async (req, res) => {
   if (!videoId || !isValidVideoId(videoId)) {
     return res.status(400).json({ error: 'Video ID غير صحيح' });
   }
-  getAltInfo(videoId).catch(() => {}); // v13.27: تحميل مسبق لروابط التشغيل المباشرة (بتتكاش 4 دقايق)
+  prewarmPlayback(videoId); // v13.27: فحص روابط التشغيل مسبقًا (الفيديو يبدأ بدون انتظار التحقق)
 
   let cached = infoCache.get(`info_full_${videoId}`);
   // لقطة قديمة كانت لسه مستنية الترجمة، والترجمة جهزت دلوقتي → أعد البناء
@@ -5515,7 +5542,7 @@ app.get('/video/qualities', async (req, res) => {
   if (!videoId || !isValidVideoId(videoId)) {
     return res.status(400).json({ error: 'Video ID غير صحيح' });
   }
-  getAltInfo(videoId).catch(() => {});
+  prewarmPlayback(videoId);
 
   const cacheKey = `qualities_v14_${videoId}`;
   const cached = infoCache.get(cacheKey);
@@ -6129,7 +6156,7 @@ app.get('/api/prefetch', async (req, res) => {
   res.json({ id, queued: true });
   setImmediate(() => {
     getRelatedVideos(id, 16).catch(() => {});
-    getVideoInfo(id).catch(() => {}).then(() => getFastStreamUrl(id)).catch(() => {});
+    getVideoInfo(id).catch(() => {}).then(() => getFastStreamUrl(id, { noRerun: true })).catch(() => {});
   });
 });
 
