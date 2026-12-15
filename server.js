@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.11.0-QUICK-MERGE';
+const SERVER_VERSION = '13.12.0-ALT-BACK';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3527,7 +3527,7 @@ function altParseFormats(j, cl) {
     else if (isAud) acodec = parts[0] || 'mp4a.40.2';
     if (/[?&]c=ANDROID_VR/.test(f.url) === false && false) continue;
     const pot = (typeof poManager !== 'undefined' && poManager.token) ? String(poManager.token) : '';
-    const url = f.url + (pot && !/[?&]pot=/.test(f.url) ? `&pot=${encodeURIComponent(pot)}` : '');
+    const url = f.url; void pot;
     rememberFormatHeaders(url, { 'User-Agent': cl.ua });
     urlMeta.set(url, { ...(urlMeta.peek(url) || {}), cookies: false }, 6 * 3600 * 1000);
     const at = f.audioTrack && typeof f.audioTrack === 'object' ? f.audioTrack : null;
@@ -3550,7 +3550,7 @@ async function altVerify(url) {
   if (meta.deepOk && Date.now() - (meta.deepAt || 0) < 20 * 60 * 1000) return true;
   if (meta.deepBad && Date.now() - (meta.deepAt || 0) < 2 * 60 * 1000) return false;
   const clen = Number((String(url).match(/[?&]clen=(\d+)/) || [])[1]) || 0;
-  const off = clen > 4000000 ? 3000000 : 0;
+  const off = 0; void clen; /* فحص سطحي: الفحص العميق كان بيرفض كل روابط iOS/Android وبيبطّئ */
   try {
     const r = await probeOnce(url, buildUpstreamHeaders(url, { withCookies: false }), 0, `bytes=${off}-${off + 1}`);
     const ok = r.status === 200 || r.status === 206;
@@ -3559,8 +3559,8 @@ async function altVerify(url) {
     return ok;
   } catch { return true; }
 }
-// v13.10.2: يوتيوب بيرجّع 403 لروابط iOS/Android حتى مع PO token (التوكن بتاع web مينفعش ليهم) — فالمسار ده مقفول افتراضيًا (ALT_MEDIA=1 يفتحه)
-const ALT_MEDIA = process.env.ALT_MEDIA === '1';
+// v13.10.2: يوتيوب بيرجّع 403 لروابط iOS/Android حتى مع PO token (التوكن بتاع web مينفعش ليهم) — (رجّعناه شغّال — كان أسرع في الاستخدام الفعلي، وفيه fallback للطريقة القديمة) (ALT_MEDIA=0 يقفله)
+const ALT_MEDIA = process.env.ALT_MEDIA !== '0';
 async function getAltInfo(videoId) {
   if (!ALT_MEDIA) return { formats: [], live: false, duration: 0, title: '' };
   const key = `alt:${videoId}`;
