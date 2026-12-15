@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.10.1-ALT-DIAG';
+const SERVER_VERSION = '13.10.2-ALT-OFF';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3559,7 +3559,10 @@ async function altVerify(url) {
     return ok;
   } catch { return true; }
 }
+// v13.10.2: يوتيوب بيرجّع 403 لروابط iOS/Android حتى مع PO token (التوكن بتاع web مينفعش ليهم) — فالمسار ده مقفول افتراضيًا (ALT_MEDIA=1 يفتحه)
+const ALT_MEDIA = process.env.ALT_MEDIA === '1';
 async function getAltInfo(videoId) {
+  if (!ALT_MEDIA) return { formats: [], live: false, duration: 0, title: '' };
   const key = `alt:${videoId}`;
   const c = altCache.get(key); if (c) return c;
   return dedupe(key, async () => {
@@ -4995,6 +4998,7 @@ app.get('/video', async (req, res) => {
       const audioFormat = String(req.query.audioFormat || req.query.af || '').trim();
       // لو المسار المطلوب (دبلجة) رابطه مرفوض/مش موجود بنرجع لنفس اللغة ثم المسار الأصلي بدل ما الطلب كله يفشل
       const src = await resolveAudioSource(videoId, /^[\w.-]+$/.test(audioFormat) ? audioFormat : '');
+      log.info(`🎧 audio ${videoId} طلب=${audioFormat || 'الأصلي'} → قُدّم=${src.formatId || 'yt-dlp'} fallback=${src.fallback || 'لا'}`);
       if (probe) return res.json({ probe: true, id: videoId, type: 'audio', formatId: audioFormat || null, servedFormatId: src.formatId, fallback: src.fallback, resolved: true, urlLength: String(src.url || '').length });
       if (wantDirect) return redirectToCdn(res, src.url, { mode: 'direct-cdn', quality: 'audio' });
       res.setHeader('X-Stream-Mode', 'proxy-audio');
