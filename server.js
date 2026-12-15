@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.12.0-ALT-BACK';
+const SERVER_VERSION = '13.13.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -170,6 +170,7 @@ class MemoryTTLCache {
     return value;
   }
   delete(key) { return this.map.delete(key); }
+  trim(frac = 0.5) { const n = Math.floor(this.map.size * frac); let i = 0; for (const k of this.map.keys()) { if (i++ >= n) break; this.map.delete(k); } return n; }
   clear() { this.map.clear(); }
   stats() {
     let fresh = 0, stale = 0; const now = Date.now();
@@ -178,8 +179,8 @@ class MemoryTTLCache {
   }
 }
 
-const infoCache = new MemoryTTLCache(500);
-const searchCache = new MemoryTTLCache(500);
+const infoCache = new MemoryTTLCache(200); // v13.13: كان 500 وكل عنصر فيه 100+ format (ذاكرة السيرفر وصلت 1GB)
+const searchCache = new MemoryTTLCache(300);
 const feedCache = new MemoryTTLCache(300);
 const streamCache = new MemoryTTLCache(1000);
 const fastStreamCache = new MemoryTTLCache(600);
@@ -187,6 +188,16 @@ const channelCache = new MemoryTTLCache(250);
 const channelMetaCache = new MemoryTTLCache(300);
 // URL → { fmt: http_headers من yt-dlp, ok/cookies: نتيجة التحقق } (v13.6)
 const urlMeta = new MemoryTTLCache(3000);
+// v13.13: حارس الذاكرة — لو العملية عدّت 820MB بنقلّل الكاشات بدل ما Railway يقتل السيرفر عند 1GB
+setInterval(() => {
+  try {
+    const rss = process.memoryUsage().rss / 1048576;
+    if (rss < 820) return;
+    const n = [infoCache, searchCache, streamCache, fastStreamCache, channelCache, subtitleCache, feedCache, itCmCache, itMetaCache, altCache].reduce((a, c) => a + (c && c.trim ? c.trim(0.6) : 0), 0);
+    if (global.gc) global.gc();
+    log.warn(`🧹 memory watchdog: rss=${Math.round(rss)}MB → حذفت ${n} عنصر من الكاش`);
+  } catch {}
+}, 20000).unref();
 // فيديوهات القناة (flat) مبتجيبش اسم القناة → كان بيظهر Unknown. نملاها من بيانات القناة نفسها.
 function fillChannelOwner(list, channel) {
   const title = channel && channel.title && channel.title !== 'قناة' ? channel.title : '';
@@ -3550,19 +3561,21 @@ async function altVerify(url) {
   if (meta.deepOk && Date.now() - (meta.deepAt || 0) < 20 * 60 * 1000) return true;
   if (meta.deepBad && Date.now() - (meta.deepAt || 0) < 2 * 60 * 1000) return false;
   const clen = Number((String(url).match(/[?&]clen=(\d+)/) || [])[1]) || 0;
-  const off = 0; void clen; /* فحص سطحي: الفحص العميق كان بيرفض كل روابط iOS/Android وبيبطّئ */
+  const off = clen > 4000000 ? 3000000 : 0; /* فحص بعد أول ~3MB: يوتيوب بيقفل روابط iOS/Android هناك */
   try {
     const r = await probeOnce(url, buildUpstreamHeaders(url, { withCookies: false }), 0, `bytes=${off}-${off + 1}`);
     const ok = r.status === 200 || r.status === 206;
     if (!ok) log.warn(`alt deep-probe ${r.status} client=${(String(url).match(/[?&]c=([A-Z_]+)/) || [])[1] || '?'} off=${off} pot=${/[?&]pot=/.test(url)} itag=${(String(url).match(/[?&]itag=(\d+)/) || [])[1] || '?'}`);
+    if (ok) { altHealth.ok++; altHealth.bad = 0; } else if (++altHealth.bad >= 4) { altHealth.until = Date.now() + 30 * 60 * 1000; altHealth.bad = 0; log.warn('alt: روابط iOS/Android بترجع 403 → المسار المباشر مقفول 30 دقيقة'); }
     urlMeta.set(url, { ...(urlMeta.peek(url) || {}), deepOk: ok, deepBad: !ok, deepAt: Date.now(), cookies: false }, 6 * 3600 * 1000);
     return ok;
   } catch { return true; }
 }
 // v13.10.2: يوتيوب بيرجّع 403 لروابط iOS/Android حتى مع PO token (التوكن بتاع web مينفعش ليهم) — (رجّعناه شغّال — كان أسرع في الاستخدام الفعلي، وفيه fallback للطريقة القديمة) (ALT_MEDIA=0 يقفله)
 const ALT_MEDIA = process.env.ALT_MEDIA !== '0';
+const altHealth = { bad: 0, ok: 0, until: 0 }; // لو روابط iOS/Android بترجع 403 في النص بنقفل المسار 30 دقيقة تلقائي
 async function getAltInfo(videoId) {
-  if (!ALT_MEDIA) return { formats: [], live: false, duration: 0, title: '' };
+  if (!ALT_MEDIA || Date.now() < altHealth.until) return { formats: [], live: false, duration: 0, title: '' };
   const key = `alt:${videoId}`;
   const c = altCache.get(key); if (c) return c;
   return dedupe(key, async () => {
