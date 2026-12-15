@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.9.0-ALT-DIRECT';
+const SERVER_VERSION = '13.10.0-ALT-AUDIO';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3050,6 +3050,24 @@ app.get('/audio-tracks', async (req, res) => {
   const cached = infoCache.get(key);
   if (cached) return res.json(cached);
   try {
+    // v13.27: لو المسار المباشر فيه مسارات صوت بلغات (audioTrack) بنستخدمها فورًا
+    try {
+      const alt = await getAltInfo(videoId);
+      const af = altAudioFormats(alt).filter(f => f.__atid);
+      if (af.length) {
+        const tracks = af.slice().sort(altAudioSort).map(f => ({
+          formatId: f.format_id, language: f.language, languagePreference: f.__adefault ? 10 : 0, isOriginal: f.__adefault,
+          codec: f.acodec, ext: f.ext, bitrate: f.abr || f.tbr || null, sampleRate: null, channels: null, note: f.__atname || null,
+          label: [f.__atname || f.language || 'und', f.__adefault ? '(الأصلي)' : '', f.abr ? `${Math.round(f.abr)}kbps` : '', f.ext].filter(Boolean).join(' · '),
+          filesize: f.filesize || null, playUrl: `/video?v=${videoId}&quality=audio&audioFormat=${encodeURIComponent(f.format_id)}`, sourceHasUrl: true
+        }));
+        const byLanguage = {}; for (const t of tracks) (byLanguage[t.language || 'und'] ||= []).push(t);
+        const out = { id: videoId, title: alt.title || null, count: tracks.length, languages: Object.keys(byLanguage), tracks, byLanguage,
+          bestByLanguage: Object.fromEntries(Object.entries(byLanguage).map(([k, l]) => [k, l[0]])), defaultPlay: `/video?v=${videoId}&quality=audio`, pending: false };
+        infoCache.set(key, out, CACHE_TTL.info);
+        return res.json(out);
+      }
+    } catch {}
     const info = await getVideoInfo(videoId);
     await waitSettled(info, 3500);   // v13.24: مبقاش بيستنى 12ث — بيرد بسرعة بالمتاح (pending) والموقع بيجدّد بعد ثواني لو فيه دبلجات
     const formats = Array.isArray(info.formats) ? info.formats : [];
@@ -3512,8 +3530,11 @@ function altParseFormats(j, cl) {
     const url = f.url + (pot && !/[?&]pot=/.test(f.url) ? `&pot=${encodeURIComponent(pot)}` : '');
     rememberFormatHeaders(url, { 'User-Agent': cl.ua });
     urlMeta.set(url, { ...(urlMeta.peek(url) || {}), cookies: false }, 6 * 3600 * 1000);
+    const at = f.audioTrack && typeof f.audioTrack === 'object' ? f.audioTrack : null;
+    const atid = at && at.id ? String(at.id) : '';
     out.push({
-      format_id: String(f.itag), url, protocol: 'https', ext: /mp4/.test(mime) ? (isAud ? 'm4a' : 'mp4') : 'webm',
+      format_id: atid ? `${f.itag}.${atid.replace(/[^\w]/g, '-')}` : String(f.itag), url,
+      language: atid ? atid.split('.')[0] : null, __atid: atid, __atname: at ? String(at.displayName || '') : '', __adefault: !!(at && at.audioIsDefault), protocol: 'https', ext: /mp4/.test(mime) ? (isAud ? 'm4a' : 'mp4') : 'webm',
       vcodec, acodec, width: f.width || null, height: f.height || null, fps: f.fps || null,
       tbr: (f.bitrate || 0) / 1000, abr: isAud ? (f.bitrate || 0) / 1000 : null,
       filesize: f.contentLength ? Number(f.contentLength) : null, http_headers: { 'User-Agent': cl.ua },
@@ -3569,6 +3590,13 @@ async function getAltInfo(videoId) {
 function altMuxedUrls(alt, h = 360) {
   return (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec !== 'none' && f.height)
     .sort((a, b) => Math.abs(a.height - h) - Math.abs(b.height - h)).map(f => f.url);
+}
+// v13.27: مسارات الصوت (دبلجات) من المسار المباشر — روابط بتشتغل من غير 403 وبدون انتظار yt-dlp
+function altAudioFormats(alt) {
+  return (alt.formats || []).filter(f => f.acodec !== 'none' && f.vcodec === 'none');
+}
+function altAudioSort(a, b) {
+  return (b.__adefault ? 1 : 0) - (a.__adefault ? 1 : 0) || (/^mp4a/.test(b.acodec) ? 1 : 0) - (/^mp4a/.test(a.acodec) ? 1 : 0) || (b.abr || 0) - (a.abr || 0);
 }
 // أقرب ارتفاع متاح (muxed أو فيديو+صوت) — بيفضّل الأعلى القريب على الأقل البعيد، عشان 240 ميفشلش لو مش موجود
 function altNearest(alt, h) {
@@ -4153,6 +4181,19 @@ function pickBestAudioUrl(info) {
 
 // يختار رابط صوت شغّال: المسار المطلوب → نفس اللغة → المسار الأصلي → أي مسار → yt-dlp من جديد
 async function resolveAudioSource(videoId, audioFormat) {
+  // v13.27: المسار المباشر أولًا (الدبلجة المطلوبة، وإلا الأصلي/الأعلى جودة)
+  try {
+    const alt = await getAltInfo(videoId);
+    const af = altAudioFormats(alt).sort(altAudioSort);
+    const want = audioFormat ? af.find(f => f.format_id === audioFormat) : null;
+    const pool = [];
+    if (want) pool.push([want, null]);
+    if (want) af.filter(f => f.language === want.language && f !== want).forEach(f => pool.push([f, 'same-language']));
+    af.filter(f => !f.__atid || f.__adefault).forEach(f => pool.push([f, audioFormat ? 'original-track' : null]));
+    af.forEach(f => pool.push([f, audioFormat ? 'original-track' : null]));
+    const seenU = new Set();
+    for (const [f, fb] of pool) { if (seenU.has(f.url)) continue; seenU.add(f.url); if (seenU.size > 4) break; if (await altVerify(f.url)) return { url: f.url, formatId: f.format_id, fallback: fb }; }
+  } catch {}
   const info = await getVideoInfo(videoId).catch(() => null);
   if (info && audioFormat && !(info.formats || []).some(f => String(f.format_id) === audioFormat)) await waitSettled(info, 12000);
   const byRate = (a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0);
@@ -5292,6 +5333,7 @@ app.get('/info', async (req, res) => {
   if (!videoId || !isValidVideoId(videoId)) {
     return res.status(400).json({ error: 'Video ID غير صحيح' });
   }
+  getAltInfo(videoId).catch(() => {}); // v13.27: تحميل مسبق لروابط التشغيل المباشرة (بتتكاش 4 دقايق)
 
   let cached = infoCache.get(`info_full_${videoId}`);
   // لقطة قديمة كانت لسه مستنية الترجمة، والترجمة جهزت دلوقتي → أعد البناء
@@ -5468,6 +5510,7 @@ app.get('/video/qualities', async (req, res) => {
   if (!videoId || !isValidVideoId(videoId)) {
     return res.status(400).json({ error: 'Video ID غير صحيح' });
   }
+  getAltInfo(videoId).catch(() => {});
 
   const cacheKey = `qualities_v14_${videoId}`;
   const cached = infoCache.get(cacheKey);
