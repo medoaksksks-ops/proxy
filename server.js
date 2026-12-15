@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.13.0-STABLE';
+const SERVER_VERSION = '13.14.0-CHANNEL-POSTS';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3373,6 +3373,105 @@ app.get('/channel/playlists', async (req, res) => {
  * GET /channel/streams?id=CHANNEL_ID&limit=30&page=1&status=all|live|upcoming|past
  * بثوث القناة: مباشر الآن / قادم / سابق
  */
+// ==========================================================================
+// v13.14 — حالة البث المباشر للقناة + منشورات القناة (Community)
+// ==========================================================================
+const chLiveCache = new MemoryTTLCache(300);
+const chPostsCache = new MemoryTTLCache(300);
+function ytGetHtml(urlStr, timeout = 7000, hop = 0) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = https.request({ hostname: u.hostname, path: u.pathname + u.search, method: 'GET', agent: keepAliveAgent, timeout, headers: {
+      'User-Agent': SUB_UA, 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip', 'Cookie': 'CONSENT=YES+1; SOCS=CAI'
+    } }, (r) => {
+      if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && hop < 3) { r.resume(); return resolve(ytGetHtml(new URL(r.headers.location, urlStr).toString(), timeout, hop + 1)); }
+      if ((r.statusCode || 0) >= 400) { r.resume(); return reject(new Error(`HTTP ${r.statusCode}`)); }
+      const s = String(r.headers['content-encoding'] || '').toLowerCase() === 'gzip' ? r.pipe(zlib.createGunzip()) : r;
+      const ch = []; let n = 0;
+      s.on('data', c => { n += c.length; if (n < 3e6) ch.push(c); }); s.on('end', () => resolve(Buffer.concat(ch).toString('utf8'))); s.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout'))); req.on('error', reject); req.end();
+  });
+}
+// GET /channel/live?id=UC...  → { live, id, title, thumbnail }
+app.get('/channel/live', async (req, res) => {
+  const cid = String(req.query.id || '');
+  if (!/^UC[\w-]{20,24}$/.test(cid)) return res.status(400).json({ error: 'channel id غير صحيح' });
+  const key = `chlive:${cid}`, c = chLiveCache.get(key);
+  if (c) return res.json(c);
+  try {
+    const out = await dedupe(key, async () => {
+      const html = await ytGetHtml(`https://www.youtube.com/channel/${cid}/live`);
+      const canon = (html.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([\w-]{11})"/) || [])[1] || '';
+      const isNow = /"isLiveNow"\s*:\s*true/.test(html) || /"liveBroadcastDetails"[^}]*"isLiveNow"\s*:\s*true/.test(html);
+      const live = !!(canon && isNow);
+      const title = live ? ((html.match(/<meta property="og:title" content="([^"]*)"/) || [])[1] || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'") : '';
+      const watching = live ? ((html.match(/"label":"([\d,.KM]+) watching now"/) || [])[1] || '') : '';
+      return { live, id: live ? canon : '', title, watching, thumbnail: live ? `https://i.ytimg.com/vi/${canon}/hqdefault_live.jpg` : '' };
+    });
+    chLiveCache.set(key, out, out.live ? 45 * 1000 : 120 * 1000);
+    res.set('Cache-Control', 'public, max-age=30'); res.json(out);
+  } catch (e) {
+    res.status(502).json({ error: 'تعذّر معرفة حالة البث', retryable: true });
+  }
+});
+// ---- منشورات القناة ----
+function itPostThumbs(img) {
+  const t = (img && (img.thumbnails || (img.image && img.image.thumbnails))) || [];
+  return t.length ? String(t[t.length - 1].url || '').replace(/=s\d+/, '=s1024').replace(/^\/\//, 'https://') : '';
+}
+function itParsePost(p) {
+  if (!p) return null;
+  const id = p.postId || p.id || '';
+  const text = itText(p.contentText) || '';
+  const att = p.backstageAttachment || {};
+  const images = [];
+  const ir = att.backstageImageRenderer; if (ir && ir.image) { const u = itPostThumbs(ir.image); if (u) images.push(u); }
+  const mc = att.postMultiImageRenderer;
+  if (mc && Array.isArray(mc.images)) for (const x of mc.images) { const r = x.backstageImageRenderer; if (r && r.image) { const u = itPostThumbs(r.image); if (u) images.push(u); } }
+  let video = null; const vr = att.videoRenderer;
+  if (vr && vr.videoId) video = { id: vr.videoId, title: itText(vr.title), thumbnail: `https://i.ytimg.com/vi/${vr.videoId}/hqdefault.jpg`, duration: itDuration(itText(vr.lengthText)), isLive: false };
+  let poll = null; const pr = att.pollRenderer;
+  if (pr && Array.isArray(pr.choices)) poll = { votes: itText(pr.totalVotes), options: pr.choices.map(c => ({ text: itText(c.text), pct: Number(String(c.votePercentage ? itText(c.votePercentage) : '').replace(/[^\d.]/g, '')) || 0 })) };
+  const likes = itText(p.voteCount) || '';
+  const cmts = itText(p.actionButtons && p.actionButtons.commentActionButtonsRenderer && p.actionButtons.commentActionButtonsRenderer.replyButton && p.actionButtons.commentActionButtonsRenderer.replyButton.buttonRenderer && p.actionButtons.commentActionButtonsRenderer.replyButton.buttonRenderer.text) || '';
+  if (!id && !text && !images.length && !video && !poll) return null;
+  return { id, text, time: itText(p.publishedTimeText), likes, comments: cmts, author: itText(p.authorText), images, video, poll, pinned: !!(p.pinnedText) };
+}
+async function itChannelPosts(cid, cursor) {
+  let data;
+  if (cursor) data = await innertubeCall('browse', { continuation: cursor }, 7000);
+  else {
+    const home = await innertubeCall('browse', { browseId: cid }, 7000);
+    const tabs = itFindAll(home, 'tabRenderer');
+    const tab = tabs.find(t => /posts|community|منشورات/i.test(String(t.title || '')) || /\/(posts|community)/.test(String(t.endpoint && t.endpoint.commandMetadata && t.endpoint.commandMetadata.webCommandMetadata && t.endpoint.commandMetadata.webCommandMetadata.url || '')));
+    const params = tab && tab.endpoint && tab.endpoint.browseEndpoint && tab.endpoint.browseEndpoint.params;
+    if (!params) return { posts: [], next: '', noTab: true };
+    data = await innertubeCall('browse', { browseId: cid, params }, 7000);
+  }
+  const raw = [...itFindAll(data, 'backstagePostRenderer'), ...itFindAll(data, 'postRenderer')];
+  const posts = raw.map(itParsePost).filter(Boolean);
+  const nextTok = itFindAll(data, 'continuationCommand').map(c => c && c.token).filter(Boolean).slice(-1)[0] || '';
+  if (!itPostsLogged && posts.length) { itPostsLogged = true; log.info(`📝 posts sample: n=${posts.length} withImg=${posts.filter(p => p.images.length).length} withVid=${posts.filter(p => p.video).length} withPoll=${posts.filter(p => p.poll).length} next=${!!nextTok}`); }
+  return { posts, next: nextTok };
+}
+let itPostsLogged = false;
+// GET /channel/posts?id=UC...&cursor=...
+app.get('/channel/posts', async (req, res) => {
+  const cid = String(req.query.id || ''), cursor = String(req.query.cursor || '').slice(0, 1500);
+  if (!/^UC[\w-]{20,24}$/.test(cid)) return res.status(400).json({ error: 'channel id غير صحيح' });
+  const key = `chposts:${cid}:${cursor}`, c = chPostsCache.get(key);
+  if (c) return res.json(c);
+  try {
+    const out = await dedupe(key, () => itChannelPosts(cid, cursor));
+    if (out.posts.length || out.noTab) chPostsCache.set(key, out, 5 * 60 * 1000);
+    res.set('Cache-Control', 'public, max-age=120'); res.json(out);
+  } catch (e) {
+    log.warn(`channel posts ${cid}: ${String(e.message || e).split('\n')[0]}`);
+    res.status(502).json({ error: 'تعذّر جلب المنشورات', retryable: true });
+  }
+});
+
 app.get('/channel/streams', async (req, res) => {
   const channelId = String(req.query.id || '');
   if (!channelId) {
