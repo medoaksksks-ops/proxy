@@ -3466,6 +3466,8 @@ async function getDirectStreamRedirect(req, res, videoId, format = 'best') {
 const ALT_CLIENTS = [
   { name: 'android_vr', body: { clientName: 'ANDROID_VR', clientVersion: '1.60.19', deviceMake: 'Oculus', deviceModel: 'Quest 3', androidSdkVersion: 32, osName: 'Android', osVersion: '12L', hl: 'en', gl: 'US' },
     ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip', cname: '28', cver: '1.60.19' },
+  { name: 'android', body: { clientName: 'ANDROID', clientVersion: '20.10.38', androidSdkVersion: 30, osName: 'Android', osVersion: '11', hl: 'en', gl: 'US' },
+    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip', cname: '3', cver: '20.10.38' },
   { name: 'ios', body: { clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82', hl: 'en', gl: 'US' },
     ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)', cname: '5', cver: '20.10.4' }
 ];
@@ -3541,7 +3543,15 @@ async function getAltInfo(videoId) {
   return dedupe(key, async () => {
     const again = altCache.get(key); if (again) return again;
     // العملاء بالتوازي — أول واحد يرجّع formats فيها فيديو شغّال هو اللي بنستخدمه
-    const results = await Promise.all(ALT_CLIENTS.map(cl => altPlayerCall(cl, videoId).then(j => ({ cl, j })).catch(e => { log.warn(`alt ${cl.name}: ${String(e.message || e)}`); return null; })));
+    // v13.27: بنستنى أول عميل يرجّع formats وبعده 700ms بس للباقيين (بدل انتظار أبطأ واحد = لحد 6 ثواني)
+    const results = [];
+    await new Promise(resolve => {
+      let pending = ALT_CLIENTS.length, grace = null;
+      ALT_CLIENTS.forEach(cl => altPlayerCall(cl, videoId).then(j => ({ cl, j })).catch(e => { log.warn(`alt ${cl.name}: ${String(e.message || e)}`); return null; }).then(r => {
+        if (r) { results.push(r); if (!grace && r.j && r.j.streamingData) grace = setTimeout(resolve, 700); }
+        if (--pending === 0) { clearTimeout(grace); resolve(); }
+      }));
+    });
     let formats = [], live = false, dur = 0, title = '';
     for (const r of results) {
       if (!r) continue;
@@ -3559,6 +3569,33 @@ async function getAltInfo(videoId) {
 function altMuxedUrls(alt, h = 360) {
   return (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec !== 'none' && f.height)
     .sort((a, b) => Math.abs(a.height - h) - Math.abs(b.height - h)).map(f => f.url);
+}
+// أقرب ارتفاع متاح (muxed أو فيديو+صوت) — بيفضّل الأعلى القريب على الأقل البعيد، عشان 240 ميفشلش لو مش موجود
+function altNearest(alt, h) {
+  const fm = alt.formats || [];
+  const hasAud = fm.some(f => f.acodec !== 'none' && f.vcodec === 'none');
+  const hs = [...new Set(fm.filter(f => f.height && f.vcodec !== 'none' && (f.acodec !== 'none' || hasAud)).map(f => f.height))];
+  if (!hs.length) return null;
+  if (hs.includes(h)) return h;
+  const cost = x => x < h ? (h - x) * 1.5 : (x - h);
+  return hs.sort((a, b) => cost(a) - cost(b))[0];
+}
+function altMuxedAt(alt, h) {
+  return (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec !== 'none' && f.height === h);
+}
+// كل أزواج فيديو+صوت المحتملة (لكل عميل) بترتيب التفضيل — بنجرّب واحد واحد لحد ما واحد يعدّي الفحص
+function altPairs(alt, h) {
+  const fm = alt.formats || [];
+  const vids = fm.filter(f => f.vcodec !== 'none' && f.acodec === 'none' && f.height === h)
+    .sort((a, b) => (/^avc1/.test(b.vcodec) ? 1 : 0) - (/^avc1/.test(a.vcodec) ? 1 : 0) || (b.tbr || 0) - (a.tbr || 0));
+  const auds = fm.filter(f => f.acodec !== 'none' && f.vcodec === 'none')
+    .sort((x, y) => (/^mp4a/.test(y.acodec) ? 1 : 0) - (/^mp4a/.test(x.acodec) ? 1 : 0) || (y.abr || 0) - (x.abr || 0));
+  const out = [];
+  for (const v of vids.slice(0, 3)) {
+    const a = auds.find(x => x.__alt === v.__alt) || auds[0];
+    if (a) out.push({ vUrl: v.url, aUrl: a.url, height: v.height, audioCodec: a.acodec });
+  }
+  return out;
 }
 // زوج فيديو+صوت لارتفاع محدد (mp4/avc + m4a) للدمج بـ ffmpeg
 function altPair(alt, h) {
@@ -4954,17 +4991,30 @@ app.get('/video', async (req, res) => {
 
       // 2) دمج video+audio للارتفاع المطلوب (ده اللي بيخلي 144 ≠ 360 ≠ 720)
       if (hasFfmpeg) {
-        // v13.26: زوج فيديو+صوت من المسار المباشر أولًا (روابط مضمونة بنفس UA العميل)
+        // v13.27: المسار المباشر أولًا — muxed أو زوج فيديو+صوت، ولو الارتفاع مش موجود بنروح لأقرب واحد (بدل ما نفشل)
         try {
           const alt = await getAltInfo(videoId);
-          const pr = altPair(alt, h);
-          if (pr && (await Promise.all([altVerify(pr.vUrl), altVerify(pr.aUrl)])).every(Boolean)) {
-            if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: pr.height, mode: 'ffmpeg', resolved: true });
-            res.setHeader('X-Video-Quality', `${pr.height}p`);
-            res.setHeader('X-Requested-Quality', `${h}p`);
-            res.setHeader('X-Stream-Mode', 'ffmpeg');
-            recordPerf('video-quality', Date.now() - requestStartedAt, true);
-            return streamMergedViaFfmpeg(req, res, pr.vUrl, pr.aUrl, videoDuration, /^mp4a/.test(String(pr.audioCodec || '')), { videoId });
+          const hh = altNearest(alt, h);
+          if (hh) {
+            for (const m of altMuxedAt(alt, hh).slice(0, 2)) {
+              if (!(await altVerify(m.url))) continue;
+              if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: hh, mode: 'progressive', resolved: true });
+              res.setHeader('X-Video-Quality', `${hh}p`);
+              res.setHeader('X-Requested-Quality', `${h}p`);
+              res.setHeader('X-Stream-Mode', 'proxy-quality');
+              recordPerf('video-quality', Date.now() - requestStartedAt, true);
+              return streamFromUpstream(req, res, m.url, 0, videoDuration, { onForbidden: async () => { altCache.delete(`alt:${videoId}`); const a2 = await getAltInfo(videoId); const m2 = altMuxedAt(a2, hh)[0]; return m2 && m2.url; } });
+            }
+            for (const pr of altPairs(alt, hh)) {
+              const oks = await Promise.all([altVerify(pr.vUrl), altVerify(pr.aUrl)]);
+              if (!oks.every(Boolean)) { log.warn(`alt pair ${hh}p رُفض (v=${oks[0]} a=${oks[1]})`); continue; }
+              if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: pr.height, mode: 'ffmpeg', resolved: true });
+              res.setHeader('X-Video-Quality', `${pr.height}p`);
+              res.setHeader('X-Requested-Quality', `${h}p`);
+              res.setHeader('X-Stream-Mode', 'ffmpeg');
+              recordPerf('video-quality', Date.now() - requestStartedAt, true);
+              return streamMergedViaFfmpeg(req, res, pr.vUrl, pr.aUrl, videoDuration, /^mp4a/.test(String(pr.audioCodec || '')), { videoId });
+            }
           }
         } catch (e) { log.warn(`alt merge ${h}p: ${String(e.message || e).split('\n')[0]}`); }
         try {
