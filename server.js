@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.19.0-MIDHAT';
+const SERVER_VERSION = '13.20.0-MEMFIX';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -408,6 +408,22 @@ function containerMemMb() {
   }
   return Math.round(os.totalmem() / 1048576);
 }
+// v13.20: الرام الفعلية للحاوية كلها (node + كل عمليات yt-dlp/ffmpeg) من غير كاش الملفات — ده اللي Railway بيقتل بيه عند الحد (1GB)
+function containerUsedMb() {
+  try {
+    let cur = readCgroupNum('/sys/fs/cgroup/memory.current'), stat = '/sys/fs/cgroup/memory.stat', key = 'inactive_file';
+    if (cur == null) { cur = readCgroupNum('/sys/fs/cgroup/memory/memory.usage_in_bytes'); stat = '/sys/fs/cgroup/memory/memory.stat'; key = 'total_inactive_file'; }
+    if (cur == null) return process.memoryUsage().rss / 1048576;
+    let inact = 0; try { const m = fs.readFileSync(stat, 'utf8').match(new RegExp('^' + key + ' (\\d+)', 'm')); if (m) inact = Number(m[1]); } catch {}
+    return Math.max(0, (cur - inact) / 1048576);
+  } catch { return process.memoryUsage().rss / 1048576; }
+}
+async function waitMemRoom(maxMs = 12000) {
+  const lim = containerMemMb(); if (!(lim > 0) || lim > 16384) return;
+  const t0 = Date.now(); let waited = false;
+  while (containerUsedMb() > lim * 0.82 && Date.now() - t0 < maxMs) { waited = true; await new Promise(r => setTimeout(r, 400)); }
+  if (waited) log.warn(`🧠 استنيت ${Math.round((Date.now() - t0) / 100) / 10}ث لحد ما الرام ترتاح قبل تشغيل yt-dlp (الرام ${Math.round(containerUsedMb())}MB من ${lim}MB)`);
+}
 function containerCpus() {
   try {
     const t = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim().split(/\s+/);
@@ -423,7 +439,7 @@ function containerCpus() {
 const PROC_MAX = (() => {
   const env = parseInt(process.env.YTDLP_MAX_PROCS, 10);
   if (env > 0) return env;
-  const byMem = Math.floor(containerMemMb() / 220);
+  const byMem = Math.floor((containerMemMb() - 420) / 260);   // v13.20: node نفسه ~350MB + كل yt-dlp ~250MB (1GB → 2 عمليات بس)
   const byCpu = Math.ceil(containerCpus() * 4);
   return Math.max(2, Math.min(10, byMem, byCpu));
 })();
@@ -1018,6 +1034,7 @@ async function runYtDlp(args, opts = {}) {
     try {
       // سقف عام لكل عمليات yt-dlp (حسب الرام/المعالج) والـ stream ليه أولوية
       await procLimiter.acquire(lane === 'stream' ? 0 : 1); gotProc = true;
+      await waitMemRoom();
       const waited = Date.now() - tq;
       if (waited > 8000) addIncident('slow', `طابور yt-dlp مزدحم: العملية استنت ${Math.round(waited / 1000)}ث قبل ما تشتغل (${lane})`, { cat: 'queue', ms: waited });
       const t1 = Date.now();
@@ -7521,13 +7538,13 @@ function memSoftLimitMb() {
 }
 const MEM_LIMIT_MB = memSoftLimitMb();
 setInterval(() => {
-  const rss = process.memoryUsage().rss / 1048576;
-  if (rss > MEM_LIMIT_MB) {
-    log.warn(`🧠 RSS ${Math.round(rss)}MB > ${MEM_LIMIT_MB}MB → تفريغ كاشات الميتاداتا`);
+  const used = containerUsedMb();                    // v13.20: بنقيس الحاوية كلها مش node بس (عمليات yt-dlp/ffmpeg كانت مستخبية عن الحارس)
+  if (used > MEM_LIMIT_MB) {
+    log.warn(`🧠 الرام ${Math.round(used)}MB > ${MEM_LIMIT_MB}MB → تفريغ كاشات الميتاداتا`);
     infoCache.clear(); searchCache.clear(); channelCache.clear(); subtitleCache.clear(); channelMetaCache.clear(); urlMeta.clear();
     if (global.gc) try { global.gc(); } catch {}
   }
-}, 30000).unref();
+}, 8000).unref();
 
 // yt-dlp: اقرا النسخة/الإمكانيات الأول، وبعدين حدّث في الخلفية (مش بيعطّل أي طلب)
 (async () => {

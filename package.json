@@ -9,7 +9,7 @@
     "npm": ">=9.0.0"
   },
   "scripts": {
-    "start": "node server.js",
+    "start": "node --max-old-space-size=320 server.js",
     "dev": "NODE_ENV=development node server.js",
     "test": "node -e \"console.log('Server started successfully')\""
   },
