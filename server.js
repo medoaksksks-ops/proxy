@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.14.0-CHANNEL-POSTS';
+const SERVER_VERSION = '13.15.0-POST-COMMENTS';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2115,7 +2115,7 @@ async function getChannelTab(channelId, tab, limit = 30) {
     id: data.channel_id || channelId,
     title: data.channel || data.uploader || 'قناة',
     followers: data.channel_follower_count || null,
-    avatar: data.thumbnails?.length ? data.thumbnails[data.thumbnails.length - 1].url : null,
+    avatar: pickImg(data.thumbnails, 176) || null,
     description: data.description || ''
   };
   channelMetaCache.set(String(channelId), chInfo, 60 * 60 * 1000);
@@ -2191,7 +2191,7 @@ async function getChannelVideos(channelId, limit = 20) {
     id: data.channel_id || channelId,
     title: data.channel || data.uploader || 'قناة',
     followers: data.channel_follower_count || null,
-    avatar: data.thumbnails?.length ? data.thumbnails[data.thumbnails.length - 1].url : null,
+    avatar: pickImg(data.thumbnails, 176) || null,
     description: data.description || ''
   };
   channelMetaCache.set(String(channelId), chInfo, 60 * 60 * 1000);
@@ -2236,7 +2236,7 @@ function mapPlaylistEntry(e) {
     title: e.title || 'قائمة تشغيل',
     author: e.uploader || e.channel || '',
     itemCount: e.playlist_count || e.n_entries || null,
-    thumbnail: thumbs.length ? thumbs[thumbs.length - 1].url : null
+    thumbnail: pickImg(thumbs, 480) || null
   };
 }
 
@@ -2268,7 +2268,7 @@ async function fetchAccountChannels(limit = 100) {
     const id = e.channel_id || e.id;
     if (!id) return null;
     const thumbs = e.thumbnails || [];
-    return { id, title: e.title || e.channel || 'قناة', avatar: thumbs.length ? thumbs[thumbs.length - 1].url : null, url: e.url || `https://www.youtube.com/channel/${id}` };
+    return { id, title: e.title || e.channel || 'قناة', avatar: pickImg(thumbs, 176) || null, url: e.url || `https://www.youtube.com/channel/${id}` };
   }).filter(Boolean);
 }
 
@@ -2625,7 +2625,7 @@ function itParseCommentsPage(videoId, data, parentId) {
     const isReply = String(id).includes('.');
     return {
       id, author: itText(r.authorText) || 'مستخدم يوتيوب', authorId: (r.authorEndpoint && r.authorEndpoint.browseEndpoint && r.authorEndpoint.browseEndpoint.browseId) || '',
-      authorThumbnail: (r.authorThumbnail && r.authorThumbnail.thumbnails && r.authorThumbnail.thumbnails.length ? r.authorThumbnail.thumbnails[r.authorThumbnail.thumbnails.length - 1].url : ''),
+      authorThumbnail: (r.authorThumbnail && r.authorThumbnail.thumbnails && r.authorThumbnail.thumbnails.length ? pickImg(r.authorThumbnail.thumbnails, 96) : ''),
       text: itCmText(r.contentText), likeCount: itViews(itText(r.voteCount) || '0'), replyCount: Number(r.replyCount) || 0,
       publishedText: itText(r.publishedTimeText), isPinned: !!r.pinnedCommentBadge, isHearted: !!(r.actionButtons && r.actionButtons.commentActionButtonsRenderer && r.actionButtons.commentActionButtonsRenderer.creatorHeart && r.actionButtons.commentActionButtonsRenderer.creatorHeart.creatorHeartRenderer && r.actionButtons.commentActionButtonsRenderer.creatorHeart.creatorHeartRenderer.isHearted === true),
       isChannelOwner: !!r.authorIsChannelOwner, isReply, parentId: isReply ? (parentId || String(id).split('.')[0]) : ''
@@ -3416,9 +3416,19 @@ app.get('/channel/live', async (req, res) => {
   }
 });
 // ---- منشورات القناة ----
+// v13.15: اختيار صورة بحجم معقول بدل أكبر نسخة (توفير نت وسرعة)
+function pickImg(arr, px) {
+  const a = (Array.isArray(arr) ? arr : []).filter(t => t && t.url);
+  if (!a.length) return '';
+  const w = t => +t.width || +t.height || 0;
+  const ok = a.filter(t => w(t) >= px).sort((x, y) => w(x) - w(y));
+  let u = String((ok[0] || a[a.length - 1]).url || '').replace(/^\/\//, 'https://');
+  if (/(ggpht|googleusercontent)\.com/.test(u)) u = u.replace(/=s\d+/, '=s' + px).replace(/=w\d+-h\d+/, '=w' + px + '-h' + px);
+  return u;
+}
 function itPostThumbs(img) {
   const t = (img && (img.thumbnails || (img.image && img.image.thumbnails))) || [];
-  return t.length ? String(t[t.length - 1].url || '').replace(/=s\d+/, '=s1024').replace(/^\/\//, 'https://') : '';
+  return pickImg(t, 640);
 }
 function itParsePost(p) {
   if (!p) return null;
@@ -3436,7 +3446,11 @@ function itParsePost(p) {
   const likes = itText(p.voteCount) || '';
   const cmts = itText(p.actionButtons && p.actionButtons.commentActionButtonsRenderer && p.actionButtons.commentActionButtonsRenderer.replyButton && p.actionButtons.commentActionButtonsRenderer.replyButton.buttonRenderer && p.actionButtons.commentActionButtonsRenderer.replyButton.buttonRenderer.text) || '';
   if (!id && !text && !images.length && !video && !poll) return null;
-  return { id, text, time: itText(p.publishedTimeText), likes, comments: cmts, author: itText(p.authorText), images, video, poll, pinned: !!(p.pinnedText) };
+  const rb = p.actionButtons && p.actionButtons.commentActionButtonsRenderer && p.actionButtons.commentActionButtonsRenderer.replyButton && p.actionButtons.commentActionButtonsRenderer.replyButton.buttonRenderer;
+  const be = rb && rb.navigationEndpoint && rb.navigationEndpoint.browseEndpoint;
+  const cp = (be && be.params) || '';
+  const avatar = pickImg(p.authorThumbnail && p.authorThumbnail.thumbnails, 96);
+  return { id, text, time: itText(p.publishedTimeText), likes, comments: cmts, author: itText(p.authorText), avatar, images, video, poll, pinned: !!(p.pinnedText), cp };
 }
 async function itChannelPosts(cid, cursor) {
   let data;
@@ -3469,6 +3483,35 @@ app.get('/channel/posts', async (req, res) => {
   } catch (e) {
     log.warn(`channel posts ${cid}: ${String(e.message || e).split('\n')[0]}`);
     res.status(502).json({ error: 'تعذّر جلب المنشورات', retryable: true });
+  }
+});
+
+// v13.15: تعليقات منشور — GET /post/comments?pid=&cp=&cursor=
+const postCmTok = new MemoryTTLCache(200);
+app.get('/post/comments', async (req, res) => {
+  const pid = String(req.query.pid || '').slice(0, 80), cp = String(req.query.cp || '').slice(0, 800), cursor = String(req.query.cursor || '').slice(0, 1500);
+  if (!pid || (!cp && !cursor)) return res.status(400).json({ error: 'المنشور مش محدد' });
+  try {
+    const r = await dedupe(`postcm:${pid}:${cursor.slice(-30)}`, async () => {
+      let token = cursor;
+      if (!token) {
+        token = postCmTok.get(pid);
+        if (!token) {
+          const data = await innertubeCall('browse', { browseId: 'FEpost_detail', params: cp }, 7000);
+          const f = itCmTokenFromNext(data);
+          if (f && f.disabled) return { comments: [], nextCursor: null, disabled: true };
+          token = (f && f.token) || (itFindAll(data, 'continuationCommand').map(c => c && c.token).filter(Boolean).slice(-1)[0]) || '';
+          if (token) postCmTok.set(pid, token, 15 * 60 * 1000);
+        }
+      }
+      if (!token) return { comments: [], nextCursor: null, empty: true };
+      return await itCommentsPage('post_' + pid, token);
+    });
+    res.set('Cache-Control', 'public, max-age=60');
+    res.json({ id: pid, count: r.comments.length, comments: r.comments, nextCursor: r.nextCursor || null, total: r.total || undefined, disabled: r.disabled || undefined });
+  } catch (e) {
+    log.warn(`post comments ${pid}: ${String(e.message || e).split('\n')[0]}`);
+    res.status(502).json({ error: 'تعذّر تحميل تعليقات المنشور', retryable: true });
   }
 });
 
@@ -5436,7 +5479,7 @@ function itParseMeta(videoId, data) {
   const desc = (sec.attributedDescription && sec.attributedDescription.content) || itText(sec.description) || '';
   const dateTxt = itText(prim.dateText);
   const dp = Date.parse(dateTxt.replace(/^(Premiered|Streamed live on|Started streaming on)\s+/i, ''));
-  const avatar = owner.thumbnail && owner.thumbnail.thumbnails && owner.thumbnail.thumbnails.length ? owner.thumbnail.thumbnails[owner.thumbnail.thumbnails.length - 1].url : '';
+  const avatar = owner.thumbnail && owner.thumbnail.thumbnails && owner.thumbnail.thumbnails.length ? pickImg(owner.thumbnail.thumbnails, 176) : '';
   return {
     id: videoId, title, fulltitle: title, author: author || 'Unknown', channelId,
     channelUrl: channelId ? `https://www.youtube.com/channel/${channelId}` : null,
