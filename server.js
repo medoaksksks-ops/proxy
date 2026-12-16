@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.18.0-STICKERS-POSTCM';
+const SERVER_VERSION = '13.19.0-MIDHAT';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2469,6 +2469,46 @@ app.get('/home', async (req, res) => {
 /**
  * GET /search?q=QUERY&limit=20&page=1
  */
+
+// ==========================================================================
+// v13.19 — مدحت: مساعد ذكاء اصطناعي. POST /ai/chat {messages:[{role,content}], context:{page,video}}
+// المزود: ANTHROPIC_API_KEY لو موجود (AI_MODEL اختياري)، وإلا Pollinations (من غير مفتاح)
+// ==========================================================================
+const aiHits = new Map();
+function aiSystem(ctx) {
+  let t = 'إنت "مدحت"، مساعد ذكي جوه موقع "تيتان تيوب" (عميل يوتيوب عربي). اتكلم بالمصري بشكل ودود ومختصر ومباشر، وكن دقيق وصريح، ولو مش عارف قول مش عارف ومتألفش معلومات. ساعد في أي سؤال عام، وفي الفيديوهات والقنوات والموقع. استخدم **غامق** للتأكيد بس وبدون جداول أو عناوين.';
+  const v = ctx && ctx.video;
+  if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}`;
+  return t;
+}
+app.post('/ai/chat', async (req, res) => {
+  const ip = req.ip || 'x', now = Date.now(), h = (aiHits.get(ip) || []).filter(x => now - x < 60000);
+  if (h.length >= 15) return res.status(429).json({ error: 'استنى شوية وكمل' });
+  h.push(now); aiHits.set(ip, h); if (aiHits.size > 5000) aiHits.clear();
+  const raw = Array.isArray(req.body && req.body.messages) ? req.body.messages : [];
+  const msgs = raw.slice(-12).map(m => ({ role: m && m.role === 'assistant' ? 'assistant' : 'user', content: String((m && m.content) || '').slice(0, 2000) })).filter(m => m.content);
+  if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return res.status(400).json({ error: 'رسالة فاضية' });
+  const sys = aiSystem(req.body.context);
+  try {
+    let reply = '';
+    const ac = new AbortController(), to = setTimeout(() => ac.abort(), 35000);
+    if (process.env.ANTHROPIC_API_KEY) {
+      const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model: process.env.AI_MODEL || 'claude-haiku-4-5', max_tokens: 700, system: sys, messages: msgs }) });
+      const j = await r.json(); if (!r.ok) throw new Error('anthropic ' + r.status + ' ' + JSON.stringify(j).slice(0, 200));
+      reply = (j.content || []).map(x => x.text || '').join('').trim();
+    } else {
+      const r = await fetch('https://text.pollinations.ai/openai', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'openai', messages: [{ role: 'system', content: sys }, ...msgs], max_tokens: 700 }) });
+      const j = await r.json(); if (!r.ok) throw new Error('pollinations ' + r.status);
+      reply = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '').trim();
+    }
+    clearTimeout(to);
+    if (!reply) throw new Error('empty reply');
+    res.json({ reply: reply.slice(0, 4000) });
+  } catch (e) {
+    console.log('🤖 مدحت فشل:', String(e.message || e).slice(0, 200));
+    res.status(502).json({ error: 'مدحت مش قادر يرد دلوقتي' });
+  }
+});
 app.get('/search', async (req, res) => {
   const { q: query } = req.query;
 
