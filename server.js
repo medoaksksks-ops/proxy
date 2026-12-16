@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.15.0-POST-COMMENTS';
+const SERVER_VERSION = '13.16.0-BANNER-HOMEMORE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2096,6 +2096,34 @@ async function getHomeFeed(region = 'EG', perSection = 12) {
 /**
  * جلب فيديوهات قناة معيّنة + بيانات القناة نفسها (الاسم، عدد المشتركين، الصورة، الوصف)
  */
+// v13.16: فصل صورة القناة عن الغلاف (yt-dlp بيرجّع الاتنين في نفس thumbnails)
+function chSplitThumbs(thumbs) {
+  const a = (Array.isArray(thumbs) ? thumbs : []).filter(t => t && t.url);
+  const isBn = t => /banner/i.test(String(t.id || '')) || ((+t.width || 0) / (+t.height || 1) >= 2.4);
+  return { avatars: a.filter(t => !isBn(t)), banners: a.filter(isBn) };
+}
+function chPickBanner(thumbs) {
+  const b = chSplitThumbs(thumbs).banners; if (!b.length) return '';
+  const w = t => +t.width || 0, ok = b.filter(t => w(t) >= 1060).sort((x, y) => w(x) - w(y));
+  return String((ok[0] || b.sort((x, y) => w(y) - w(x))[0]).url || '').replace(/^\/\//, 'https://');
+}
+const chBannerCache = new MemoryTTLCache(300);
+async function chBannerFromIt(cid) {
+  const hit = chBannerCache.get(cid); if (hit !== undefined && hit !== null) return hit;
+  let out = '';
+  try {
+    const data = await innertubeCall('browse', { browseId: cid }, 6000);
+    const srcs = [];
+    for (const k of ['imageBannerViewModel', 'c4TabbedHeaderRenderer', 'pageHeaderViewModel']) for (const n of itFindAll(data, k)) {
+      const img = n.image || n.banner || n.bannerImage; const arr = (img && (img.sources || img.thumbnails)) || [];
+      for (const x of arr) if (x && x.url) srcs.push(x);
+    }
+    for (const n of itFindAll(data, 'imageBannerViewModel')) for (const x of ((n.image && n.image.sources) || [])) if (x && x.url) srcs.push(x);
+    if (srcs.length) { const w = t => +t.width || 0; srcs.sort((x, y) => w(x) - w(y)); out = String((srcs.find(t => w(t) >= 1060) || srcs[srcs.length - 1]).url).replace(/^\/\//, 'https://'); }
+  } catch (e) { log.warn(`banner ${cid}: ${String(e.message || e).split('\n')[0]}`); }
+  chBannerCache.set(cid, out, out ? 6 * 3600 * 1000 : 10 * 60 * 1000);
+  return out;
+}
 async function getChannelTab(channelId, tab, limit = 30) {
   const safeTab = ['playlists', 'streams', 'live'].includes(tab) ? (tab === 'live' ? 'streams' : tab) : 'videos';
   // يدعم UC... أو @handle
@@ -2115,7 +2143,8 @@ async function getChannelTab(channelId, tab, limit = 30) {
     id: data.channel_id || channelId,
     title: data.channel || data.uploader || 'قناة',
     followers: data.channel_follower_count || null,
-    avatar: pickImg(data.thumbnails, 176) || null,
+    avatar: pickImg(chSplitThumbs(data.thumbnails).avatars, 176) || null,
+    banner: chPickBanner(data.thumbnails) || '',
     description: data.description || ''
   };
   channelMetaCache.set(String(channelId), chInfo, 60 * 60 * 1000);
@@ -2191,7 +2220,8 @@ async function getChannelVideos(channelId, limit = 20) {
     id: data.channel_id || channelId,
     title: data.channel || data.uploader || 'قناة',
     followers: data.channel_follower_count || null,
-    avatar: pickImg(data.thumbnails, 176) || null,
+    avatar: pickImg(chSplitThumbs(data.thumbnails).avatars, 176) || null,
+    banner: chPickBanner(data.thumbnails) || '',
     description: data.description || ''
   };
   channelMetaCache.set(String(channelId), chInfo, 60 * 60 * 1000);
@@ -2392,6 +2422,25 @@ app.get('/trending', async (req, res) => {
       details: NODE_ENV === 'development' ? error.message : undefined
     });
   }
+});
+
+// v13.16: «اخترناهولك» بلا نهاية — كل صفحة بتلف على أقسام الهوم وبتجيب نتايج جديدة
+const homeMoreCache = new MemoryTTLCache(80);
+app.get('/home/more', async (req, res) => {
+  const page = Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), 30), per = 8, L = HOME_SECTIONS.length;
+  try {
+    const parts = await Promise.all([0, 1, 2].map(async k => {
+      const idx = (page - 1) * 3 + k, sec = HOME_SECTIONS[idx % L], round = Math.floor(idx / L);
+      const need = (round + 1) * per + 8, ck = `hm:${sec.key}:${need}`;
+      let pool = homeMoreCache.get(ck);
+      if (!pool) { pool = await dedupe(ck, () => searchVideos(sec.query, need, { sort: 'relevance', type: 'video' })).catch(() => []); if (pool.length) homeMoreCache.set(ck, pool, 20 * 60 * 1000); }
+      return pool.slice(round * per, round * per + per).map(v => ({ ...v, section: sec.key }));
+    }));
+    const out = [], seen = new Set(); const mx = Math.max(...parts.map(a => a.length), 0);
+    for (let i = 0; i < mx; i++) for (const a of parts) { const v = a[i]; if (v && v.id && !seen.has(v.id)) { seen.add(v.id); out.push(v); } }
+    res.set('Cache-Control', 'public, max-age=120');
+    res.json({ page, count: out.length, hasMore: page < 30, results: out });
+  } catch (e) { log.warn(`home/more ${page}: ${String(e.message || e).split('\n')[0]}`); res.status(502).json({ error: 'تعذّر تحميل المزيد', retryable: true }); }
 });
 
 /**
@@ -3294,6 +3343,7 @@ app.get('/channel', async (req, res) => {
         data = await getChannelTab(channelId, tab === 'live' ? 'streams' : tab, poolSize);
         channelCache.set(dataCacheKey, data, tab === 'streams' || tab === 'live' ? 60 * 1000 : CACHE_TTL.channel);
       }
+      if (data.channel && !data.channel.banner && String(channelId).startsWith('UC') && IT_ENABLED) { const bn = await chBannerFromIt(String(channelId)); if (bn) data.channel.banner = bn; }
       const start = (pageNum - 1) * pageSize;
       const items = (data.entries || []).slice(start, start + pageSize);
       return res.json({
@@ -3324,6 +3374,7 @@ app.get('/channel', async (req, res) => {
       });
     }
 
+    if (data.channel && !data.channel.banner && String(channelId).startsWith('UC') && IT_ENABLED) { const bn = await chBannerFromIt(String(channelId)); if (bn) data.channel.banner = bn; }
     const start = (pageNum - 1) * pageSize;
     const videos = data.videos.slice(start, start + pageSize);
     const hasMore = data.videos.length > start + pageSize;
