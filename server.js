@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.17.0-CHANNEL-ABOUT';
+const SERVER_VERSION = '13.18.0-STICKERS-POSTCM';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2663,7 +2663,20 @@ function itParseCommentsPage(videoId, data, parentId) {
     const hearted = /^TOOLBAR_HEART_STATE_HEARTED$/i.test(String(tbSt.heartState || '')) || /^TOOLBAR_HEART_STATE_HEARTED$/i.test(String(tl.heartState || ''));
     const id = pr.commentId || vm.commentId;
     const isReply = (pr.replyLevel || 0) > 0 || String(id).includes('.');
+    // v13.18: ملصقات/إيموجي مخصصة/تعليق صوتي
+    const attachments = []; let hasVoice = false;
+    try {
+      const pushSrc = (srcs, w, h, at, kind) => { const a = (Array.isArray(srcs) ? srcs : []).filter(x => x && x.url); if (!a.length) return; const best = a.slice().sort((x, y) => (+x.width || 0) - (+y.width || 0)); const u = String((best.find(x => (+x.width || 0) >= 160) || best[best.length - 1]).url).replace(/^\/\//, 'https://'); attachments.push({ type: kind || ((w || +best[best.length - 1].width || 0) >= 64 ? 'sticker' : 'emoji'), url: u, w: w || +best[best.length - 1].width || 0, h: h || +best[best.length - 1].height || 0, at: at == null ? -1 : at }); };
+      for (const run of ((pr.content && pr.content.attachmentRuns) || [])) {
+        const el = run.element || {}, lp = ((el.properties || {}).layoutProperties) || {};
+        pushSrc(itFindAll(run, 'sources')[0], +((lp.width || {}).value) || 0, +((lp.height || {}).value) || 0, run.startIndex);
+      }
+      for (const k of Object.keys(pr)) if (k !== 'content' && /sticker|attachment|image/i.test(k) && pr[k] && typeof pr[k] === 'object') { const srcs = itFindAll(pr[k], 'sources')[0]; if (srcs) pushSrc(srcs, 0, 0, -1, 'sticker'); }
+      const raw = JSON.stringify(pr); hasVoice = /voice|audioAttachment|audio_attach/i.test(raw);
+      if ((attachments.length || hasVoice) && !itParseCommentsPage._attLogged) { itParseCommentsPage._attLogged = 1; log.info(`🧩 comment attachments sample: n=${attachments.length} types=${[...new Set(attachments.map(a => a.type))].join(',')} voice=${hasVoice} keys=${Object.keys(pr).join(',').slice(0, 160)}`); }
+    } catch {}
     return {
+      attachments: attachments.length ? attachments : undefined, hasVoice: hasVoice || undefined,
       id, author: String(au.displayName || '').replace(/^@/, '@') || 'مستخدم يوتيوب', authorId: au.channelId || '', authorThumbnail: au.avatarThumbnailUrl || (e.avatar && e.avatar.image && e.avatar.image.sources && e.avatar.image.sources[0] && e.avatar.image.sources[0].url) || '',
       text: itCmText(pr.content), likeCount: itViews(tl.likeCountNotliked || tl.likeCountLiked || '0'), replyCount: parseInt(String(tl.replyCount || '0').replace(/\D/g, ''), 10) || 0,
       publishedText: pr.publishedTime || '', isPinned: !!vm.pinnedText, isHearted: hearted, isChannelOwner: !!au.isCreator, isReply, parentId: isReply ? (parentId || String(id).split('.')[0]) : ''
@@ -3541,17 +3554,28 @@ app.get('/channel/posts', async (req, res) => {
 const postCmTok = new MemoryTTLCache(200);
 app.get('/post/comments', async (req, res) => {
   const pid = String(req.query.pid || '').slice(0, 80), cp = String(req.query.cp || '').slice(0, 800), cursor = String(req.query.cursor || '').slice(0, 1500);
-  if (!pid || (!cp && !cursor)) return res.status(400).json({ error: 'المنشور مش محدد' });
+  if (!pid) return res.status(400).json({ error: 'المنشور مش محدد' });
   try {
     const r = await dedupe(`postcm:${pid}:${cursor.slice(-30)}`, async () => {
       let token = cursor;
       if (!token) {
         token = postCmTok.get(pid);
         if (!token) {
-          const data = await innertubeCall('browse', { browseId: 'FEpost_detail', params: cp }, 7000);
-          const f = itCmTokenFromNext(data);
-          if (f && f.disabled) return { comments: [], nextCursor: null, disabled: true };
-          token = (f && f.token) || (itFindAll(data, 'continuationCommand').map(c => c && c.token).filter(Boolean).slice(-1)[0]) || '';
+          let how = '';
+          if (cp) {
+            try { const data = await innertubeCall('browse', { browseId: 'FEpost_detail', params: cp }, 7000); const f = itCmTokenFromNext(data); if (f && f.disabled) return { comments: [], nextCursor: null, disabled: true }; token = (f && f.token) || (itFindAll(data, 'continuationCommand').map(c => c && c.token).filter(Boolean).slice(-1)[0]) || ''; if (token) how = 'browse'; }
+            catch (e) { log.warn(`post comments browse ${pid}: ${String(e.message || e).split('\n')[0]}`); }
+          }
+          if (!token) {
+            // احتياطي: صفحة المنشور نفسها (ytInitialData) بتحتوي على توكن التعليقات
+            try {
+              const html = await ytGetHtml(`https://www.youtube.com/post/${encodeURIComponent(pid)}`, 8000);
+              const i = html.indexOf('ytInitialData'); const a = i >= 0 ? html.indexOf('{', i) : -1;
+              if (a > 0) { let depth = 0, inStr = false, esc = false, end = -1; for (let k = a; k < html.length; k++) { const ch = html[k]; if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; } else if (ch === '"') inStr = true; else if (ch === '{') depth++; else if (ch === '}') { if (--depth === 0) { end = k; break; } } } 
+                if (end > 0) { const data = JSON.parse(html.slice(a, end + 1)); const f = itCmTokenFromNext(data); if (f && f.disabled) return { comments: [], nextCursor: null, disabled: true }; token = (f && f.token) || ''; if (token) how = 'html'; } }
+            } catch (e) { log.warn(`post comments html ${pid}: ${String(e.message || e).split('\n')[0]}`); }
+          }
+          log.info(`💬 post comments ${pid}: token=${token ? how : 'none'} cp=${cp ? 'yes' : 'no'}`);
           if (token) postCmTok.set(pid, token, 15 * 60 * 1000);
         }
       }
@@ -3559,6 +3583,7 @@ app.get('/post/comments', async (req, res) => {
       return await itCommentsPage('post_' + pid, token);
     });
     res.set('Cache-Control', 'public, max-age=60');
+    if (r.empty) return res.status(502).json({ error: 'مقدرتش ألاقي تعليقات المنشور دلوقتي', retryable: true });
     res.json({ id: pid, count: r.comments.length, comments: r.comments, nextCursor: r.nextCursor || null, total: r.total || undefined, disabled: r.disabled || undefined });
   } catch (e) {
     log.warn(`post comments ${pid}: ${String(e.message || e).split('\n')[0]}`);
@@ -3816,7 +3841,7 @@ async function altVerify(url) {
 }
 // v13.10.2: يوتيوب بيرجّع 403 لروابط iOS/Android حتى مع PO token (التوكن بتاع web مينفعش ليهم) — (رجّعناه شغّال — كان أسرع في الاستخدام الفعلي، وفيه fallback للطريقة القديمة) (ALT_MEDIA=0 يقفله)
 const ALT_MEDIA = process.env.ALT_MEDIA !== '0';
-const altHealth = { bad: 0, ok: 0, until: 0 }; // لو روابط iOS/Android بترجع 403 في النص بنقفل المسار 30 دقيقة تلقائي
+const altHealth = { bad: 0, ok: 0, until: 0, empty: 0 }; // لو روابط iOS/Android بترجع 403 في النص بنقفل المسار 30 دقيقة تلقائي
 async function getAltInfo(videoId) {
   if (!ALT_MEDIA || Date.now() < altHealth.until) return { formats: [], live: false, duration: 0, title: '' };
   const key = `alt:${videoId}`;
@@ -3841,7 +3866,8 @@ async function getAltInfo(videoId) {
       formats = formats.concat(altParseFormats(r.j, r.cl));
     }
     const out = { formats, live, duration: dur, title };
-    if (formats.length) altCache.set(key, out, 4 * 60 * 1000);
+    if (formats.length) { altCache.set(key, out, 4 * 60 * 1000); altHealth.empty = 0; }
+    else if (!live && ++altHealth.empty >= 4) { altHealth.empty = 0; altHealth.until = Date.now() + 20 * 60 * 1000; log.warn('alt path بيرجّع 0 formats 4 مرات ورا بعض — قفلته 20 دقيقة (بنروح yt-dlp على طول بدل ما نضيّع ثواني)'); }
     log.info(`alt info ${videoId}: ${formats.length} formats (${[...new Set(formats.map(f => f.__alt))].join(',') || 'none'}) heights=${[...new Set(formats.filter(f => f.height).map(f => f.height))].sort((a, b) => a - b).join(',')}`);
     return out;
   });
