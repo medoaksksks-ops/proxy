@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.16.0-BANNER-HOMEMORE';
+const SERVER_VERSION = '13.17.0-CHANNEL-ABOUT';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3564,6 +3564,56 @@ app.get('/post/comments', async (req, res) => {
     log.warn(`post comments ${pid}: ${String(e.message || e).split('\n')[0]}`);
     res.status(502).json({ error: 'تعذّر تحميل تعليقات المنشور', retryable: true });
   }
+});
+
+// v13.17: إحصائيات القناة — GET /channel/about?id=UC...
+const chAboutCache = new MemoryTTLCache(200);
+function chNum(t) {
+  const x = String(t || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/,/g, '');
+  const m = x.match(/([\d.]+)\s*(k|m|b|ألف|الف|مليون|مليار)?/i); if (!m) return null;
+  let n = parseFloat(m[1]); if (!Number.isFinite(n)) return null; const u = (m[2] || '').toLowerCase();
+  if (u === 'k' || u === 'ألف' || u === 'الف') n *= 1e3; else if (u === 'm' || u === 'مليون') n *= 1e6; else if (u === 'b' || u === 'مليار') n *= 1e9;
+  return Math.round(n);
+}
+async function itChannelAbout(cid) {
+  const out = { id: cid, subscribers: null, videos: null, views: null, joined: '', country: '', handle: '', links: [] };
+  const take = (data) => {
+    for (const a of itFindAll(data, 'aboutChannelViewModel')) {
+      if (a.subscriberCountText) out.subscribers = chNum(itText(a.subscriberCountText)) ?? out.subscribers;
+      if (a.videoCountText) out.videos = chNum(itText(a.videoCountText)) ?? out.videos;
+      if (a.viewCountText) out.views = chNum(itText(a.viewCountText)) ?? out.views;
+      if (a.joinedDateText) out.joined = String(itText(a.joinedDateText) || out.joined).replace(/^\s*(انضم|Joined)\s*(في|on)?\s*/i, '');
+      if (a.country) out.country = String(itText(a.country) || out.country);
+      if (a.canonicalChannelUrl) out.handle = (String(a.canonicalChannelUrl).match(/@[^/?#]+/) || [out.handle])[0];
+      for (const l of (a.links || [])) { const v = l.channelExternalLinkViewModel; if (v) { const u = itText(v.link); if (u) out.links.push({ title: itText(v.title), url: /^https?:/.test(u) ? u : 'https://' + u }); } }
+    }
+    for (const m of itFindAll(data, 'contentMetadataViewModel')) for (const row of (m.metadataRows || [])) for (const part of (row.metadataParts || [])) {
+      const t = itText(part.text); if (!t) continue;
+      if (/^@/.test(t)) out.handle = out.handle || t;
+      else if (/subscriber|مشترك/i.test(t) && out.subscribers == null) out.subscribers = chNum(t);
+      else if (/video|فيديو/i.test(t) && out.videos == null) out.videos = chNum(t);
+    }
+    const r = itFindAll(data, 'channelAboutFullMetadataRenderer')[0];
+    if (r) { if (r.viewCountText && out.views == null) out.views = chNum(itText(r.viewCountText)); if (r.joinedDateText && !out.joined) out.joined = String(itText(r.joinedDateText)).replace(/^\s*(انضم|Joined)\s*(في|on)?\s*/i, ''); if (r.country && !out.country) out.country = itText(r.country); }
+  };
+  const home = await innertubeCall('browse', { browseId: cid }, 7000); take(home);
+  if (out.views == null || !out.joined) {
+    // صفحة «حول» الحديثة بتيجي عن طريق توكن لوحة التفاعل
+    const toks = [];
+    for (const e of itFindAll(home, 'showEngagementPanelEndpoint')) for (const c of itFindAll(e, 'continuationCommand')) if (c && c.token) toks.push(c.token);
+    for (const t of toks.slice(0, 2)) { try { take(await innertubeCall('browse', { continuation: t }, 7000)); if (out.views != null && out.joined) break; } catch {} }
+  }
+  return out;
+}
+app.get('/channel/about', async (req, res) => {
+  const cid = String(req.query.id || '');
+  if (!/^UC[\w-]{20,24}$/.test(cid)) return res.status(400).json({ error: 'channel id غير صحيح' });
+  const hit = chAboutCache.get(cid); if (hit) return res.json(hit);
+  try {
+    const out = await dedupe(`chabout:${cid}`, () => itChannelAbout(cid));
+    chAboutCache.set(cid, out, 30 * 60 * 1000);
+    res.set('Cache-Control', 'public, max-age=300'); res.json(out);
+  } catch (e) { log.warn(`channel about ${cid}: ${String(e.message || e).split('\n')[0]}`); res.status(502).json({ error: 'تعذّر جلب إحصائيات القناة', retryable: true }); }
 });
 
 app.get('/channel/streams', async (req, res) => {
