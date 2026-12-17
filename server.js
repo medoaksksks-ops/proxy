@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.27.0-MIDHAT-SHARE';
+const SERVER_VERSION = '13.28.0-STICKERS';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2891,6 +2891,19 @@ function itParseCommentsPage(videoId, data, parentId) {
         pushSrc(itFindAll(run, 'sources')[0], +((lp.width || {}).value) || 0, +((lp.height || {}).value) || 0, run.startIndex);
       }
       for (const k of Object.keys(pr)) if (k !== 'content' && /sticker|attachment|image/i.test(k) && pr[k] && typeof pr[k] === 'object') { const srcs = itFindAll(pr[k], 'sources')[0]; if (srcs) pushSrc(srcs, 0, 0, -1, 'sticker'); }
+      // v13.28: ملصقات — أي مصدر صورة كبير (>=100px) جوه التعليق مش متسجّل قبل كده يتعامل كملصق
+      try {
+        if (!attachments.some(x => x.type === 'sticker')) {
+          const seenU = new Set(attachments.map(x => x.url));
+          for (const srcs of itFindAll(pr, 'sources')) {
+            const arr = (Array.isArray(srcs) ? srcs : []).filter(x => x && x.url); if (!arr.length) continue;
+            const big = arr.slice().sort((x, y) => (+y.width || 0) - (+x.width || 0))[0], w = +big.width || 0;
+            const u = String(big.url).replace(/^\/\//, 'https://');
+            if (w >= 100 && !seenU.has(u)) { seenU.add(u); attachments.push({ type: 'sticker', url: u, w, h: +big.height || 0, at: -1 }); }
+          }
+        }
+        if (/sticker/i.test(JSON.stringify(pr)) && !itParseCommentsPage._stkLogged) { itParseCommentsPage._stkLogged = 1; const j = JSON.stringify(pr), i = j.search(/sticker/i); log.info('🧩 sticker sample: ' + j.slice(Math.max(0, i - 150), i + 350)); }
+      } catch {}
       const raw = JSON.stringify(pr); hasVoice = /voice|audioAttachment|audio_attach/i.test(raw);
       if ((attachments.length || hasVoice) && !itParseCommentsPage._attLogged) { itParseCommentsPage._attLogged = 1; log.info(`🧩 comment attachments sample: n=${attachments.length} types=${[...new Set(attachments.map(a => a.type))].join(',')} voice=${hasVoice} keys=${Object.keys(pr).join(',').slice(0, 160)}`); }
     } catch {}
