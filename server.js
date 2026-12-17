@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.21.0-SUMMARY';
+const SERVER_VERSION = '13.22.0-MIDHAT-IMG';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -114,7 +114,7 @@ app.use((req, res, next) => {
 // The cookies panel sends text/plain, so express.json() alone would leave
 // req.body undefined and the server would incorrectly report "الكوكيز فارغة".
 app.use(express.text({ type: ['text/plain', 'text/*'], limit: '1mb' }));
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '4mb' }));   // v13.22: مدحت بيستقبل صور مضغوطة
 
 // ضغط ردود JSON فقط (مش الفيديو) — يقلل وقت التحميل على الموبايل بوضوح
 app.use((req, res, next) => {
@@ -2492,22 +2492,28 @@ app.get('/home', async (req, res) => {
 // المزود: ANTHROPIC_API_KEY لو موجود (AI_MODEL اختياري)، وإلا Pollinations (من غير مفتاح)
 // ==========================================================================
 const aiHits = new Map();
-function aiSystem(ctx) {
-  let t = 'إنت "مدحت"، مساعد ذكي جوه موقع "تيتان تيوب" (عميل يوتيوب عربي). اتكلم بالمصري بشكل ودود ومختصر ومباشر، وكن دقيق وصريح، ولو مش عارف قول مش عارف ومتألفش معلومات. ساعد في أي سؤال عام، وفي الفيديوهات والقنوات والموقع. استخدم **غامق** للتأكيد بس وبدون جداول أو عناوين.';
+function aiSystem(ctx, mode) {
+  let t = 'إنت "مدحت"، مساعد ذكاء اصطناعي شخصي ذكي وودود جوه تطبيق "تيتان تيوب". اتكلم بالمصري الطبيعي (وبالفصحى لو المستخدم كتب فصحى أو لغة تانية رد بلغته). كن دقيق وصريح ومفيد، ولو مش عارف قول مش عارف ومتألفش معلومات. تقدر تساعد في أي حاجة: أسئلة عامة، شرح، كتابة، ترجمة، برمجة، حل مسائل، تحليل صور بيبعتها المستخدم، وكمان الفيديوهات والموقع. لو المستخدم بعت صورة اوصفها واشرح اللي فيها وجاوب على سؤاله عنها. التنسيق: استخدم **غامق** وقوايم بـ - ولو فيه كود حطه في ``` ``` مع اسم اللغة. بلاش عناوين # ولا جداول.';
+  if (mode === 'short') t += ' الأسلوب: رد مختصر جدًا ومباشر في سطرين أو تلاتة.';
+  else if (mode === 'deep') t += ' الأسلوب: رد مفصل ومنظم خطوة بخطوة مع أمثلة لو يفيد.';
+  else t += ' الأسلوب: رد متوازن، مختصر بس كامل.';
   const v = ctx && ctx.video;
-  if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}`;
+  if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}\n(استخدم ده بس لو سؤاله له علاقة بالفيديو.)`;
   return t;
 }
+const AI_IMG_RE = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+\/=]+)$/;
 async function aiComplete(system, msgs, maxTokens = 700) {
-  const ac = new AbortController(), to = setTimeout(() => ac.abort(), 45000);
+  const ac = new AbortController(), to = setTimeout(() => ac.abort(), 55000);
   try {
     if (process.env.ANTHROPIC_API_KEY) {
       const model = process.env.AI_MODEL || 'claude-haiku-4-5';
-      const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: msgs }) });
+      const am = msgs.map(m => { const im = (m.images || []).map(u => { const k = AI_IMG_RE.exec(u); return k ? { type: 'image', source: { type: 'base64', media_type: k[1], data: k[2] } } : null; }).filter(Boolean); return { role: m.role, content: im.length ? [...im, { type: 'text', text: m.content || 'اشرح الصورة' }] : m.content }; });
+      const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: am }) });
       const j = await r.json(); if (!r.ok) throw new Error('anthropic ' + r.status + ' ' + JSON.stringify(j).slice(0, 200));
       return { text: (j.content || []).map(x => x.text || '').join('').trim(), model };
     }
-    const r = await fetch('https://text.pollinations.ai/openai', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'openai', messages: [{ role: 'system', content: system }, ...msgs], max_tokens: maxTokens }) });
+    const om = msgs.map(m => { const im = (m.images || []).filter(u => AI_IMG_RE.test(u)); return { role: m.role, content: im.length ? [{ type: 'text', text: m.content || 'اشرح الصورة' }, ...im.map(u => ({ type: 'image_url', image_url: { url: u } }))] : m.content }; });
+    const r = await fetch('https://text.pollinations.ai/openai', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'openai', messages: [{ role: 'system', content: system }, ...om], max_tokens: maxTokens }) });
     const j = await r.json(); if (!r.ok) throw new Error('pollinations ' + r.status);
     return { text: String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '').trim(), model: 'free' };
   } finally { clearTimeout(to); }
@@ -2520,12 +2526,19 @@ function aiRate(ip, max) {
 app.post('/ai/chat', async (req, res) => {
   if (!aiRate(req.ip || 'x', 15)) return res.status(429).json({ error: 'استنى شوية وكمل' });
   const raw = Array.isArray(req.body && req.body.messages) ? req.body.messages : [];
-  const msgs = raw.slice(-12).map(m => ({ role: m && m.role === 'assistant' ? 'assistant' : 'user', content: String((m && m.content) || '').slice(0, 2000) })).filter(m => m.content);
+  let imgBudget = 4;
+  const msgs = raw.slice(-14).map(m => {
+    const o = { role: m && m.role === 'assistant' ? 'assistant' : 'user', content: String((m && m.content) || '').slice(0, 4000) };
+    if (o.role === 'user' && Array.isArray(m.images)) o.images = m.images.filter(u => typeof u === 'string' && u.length < 1800000 && AI_IMG_RE.test(u)).slice(0, 3).slice(0, Math.max(0, imgBudget));
+    imgBudget -= (o.images || []).length;
+    return o;
+  }).filter(m => m.content || (m.images && m.images.length));
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return res.status(400).json({ error: 'رسالة فاضية' });
+  const mode = ['short', 'deep'].includes(req.body.mode) ? req.body.mode : 'normal';
   try {
-    const r = await aiComplete(aiSystem(req.body.context), msgs, 700);
+    const r = await aiComplete(aiSystem(req.body.context, mode), msgs, mode === 'deep' ? 1800 : mode === 'short' ? 400 : 1100);
     if (!r.text) throw new Error('empty reply');
-    res.json({ reply: r.text.slice(0, 4000), model: r.model });
+    res.json({ reply: r.text.slice(0, 8000), model: r.model });
   } catch (e) {
     console.log('🤖 مدحت فشل:', String(e.message || e).slice(0, 200));
     res.status(502).json({ error: 'مدحت مش قادر يرد دلوقتي' });
