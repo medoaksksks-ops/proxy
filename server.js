@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.26.0-MIDHAT2';
+const SERVER_VERSION = '13.27.0-MIDHAT-SHARE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2604,6 +2604,40 @@ app.get('/ai/img/:name', (req, res) => {
     if (err) return res.status(404).json({ error: 'الصورة اتمسحت من السيرفر' });
     res.set({ 'Content-Type': { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' }[m[2]], 'Cache-Control': 'public, max-age=2592000, immutable', 'X-Content-Type-Options': 'nosniff' });
     res.send(buf);
+  });
+});
+// ---- مشاركة محادثة مدحت: POST /ai/share → {id}  و GET /ai/share/:id (لقطة للمحادثة، مخزّنة على قرص السيرفر) ----
+const AI_SHARE_DIR = require('path').join(os.tmpdir(), 'titan-ai-share');
+try { fs.mkdirSync(AI_SHARE_DIR, { recursive: true }); } catch {}
+const SHARE_AB = 'abcdefghjkmnpqrstuvwxyz23456789';
+function aiSharePrune() {
+  try {
+    const fl = fs.readdirSync(AI_SHARE_DIR).map(f => { const st = fs.statSync(require('path').join(AI_SHARE_DIR, f)); return { f, t: st.mtimeMs }; }).sort((a, b) => b.t - a.t);
+    fl.forEach((x, i) => { if (i > 500 || Date.now() - x.t > 90 * 86400000) { try { fs.unlinkSync(require('path').join(AI_SHARE_DIR, x.f)); } catch {} } });
+  } catch {}
+}
+app.post('/ai/share', (req, res) => {
+  if (!aiRate(req.ip || 'x', 6)) return res.status(429).json({ error: 'استنى شوية وجرّب تاني' });
+  const b = req.body || {}, src = Array.isArray(b.msgs) ? b.msgs.slice(0, 60) : [];
+  const msgs = src.map(m => {
+    const o = { r: m && m.r === 'a' ? 'a' : 'u', t: String((m && m.t) || '').slice(0, 8000) };
+    const u = Array.isArray(m && m.u) ? m.u.filter(x => typeof x === 'string' && /^https?:\/\/[^\s"'<>]{4,300}$/.test(x)).slice(0, 3) : [];
+    if (u.length) o.u = u;
+    return o;
+  }).filter(m => m.t || m.u);
+  if (!msgs.length) return res.status(400).json({ error: 'المحادثة فاضية' });
+  const body = JSON.stringify({ title: String(b.title || 'محادثة مع مدحت').slice(0, 60), msgs, at: Date.now() });
+  if (body.length > 220000) return res.status(413).json({ error: 'المحادثة كبيرة أوي' });
+  let id = ''; for (let i = 0; i < 8; i++) id += SHARE_AB[require('crypto').randomInt(SHARE_AB.length)];
+  try { fs.writeFileSync(require('path').join(AI_SHARE_DIR, id + '.json'), body); if (Math.random() < 0.15) aiSharePrune(); res.json({ id }); }
+  catch (e) { res.status(500).json({ error: 'تعذّر حفظ المشاركة' }); }
+});
+app.get('/ai/share/:id', (req, res) => {
+  const id = String(req.params.id || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!/^[a-z0-9]{8}$/.test(id)) return res.status(404).json({ error: 'كود غلط' });
+  fs.readFile(require('path').join(AI_SHARE_DIR, id + '.json'), 'utf8', (err, t) => {
+    if (err) return res.status(404).json({ error: 'الكود ده مش موجود أو اتمسح' });
+    res.set('Cache-Control', 'no-store'); res.type('json').send(t);
   });
 });
 // ---- تلخيص الفيديو (ذكاء اصطناعي منفصل عن مدحت): GET /ai/summary?v=ID ----
