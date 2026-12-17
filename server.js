@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.25.0-GEMINI-MODEL';
+const SERVER_VERSION = '13.26.0-MIDHAT2';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2492,13 +2492,16 @@ app.get('/home', async (req, res) => {
 // المزود: ANTHROPIC_API_KEY لو موجود (AI_MODEL اختياري)، وإلا Pollinations (من غير مفتاح)
 // ==========================================================================
 const aiHits = new Map();
-function aiSystem(ctx, mode) {
-  let t = 'إنت "مدحت"، مساعد ذكاء اصطناعي شخصي ذكي وودود جوه تطبيق "تيتان تيوب". اتكلم بالمصري الطبيعي (وبالفصحى لو المستخدم كتب فصحى أو لغة تانية رد بلغته). كن دقيق وصريح ومفيد، ولو مش عارف قول مش عارف ومتألفش معلومات. تقدر تساعد في أي حاجة: أسئلة عامة، شرح، كتابة، ترجمة، برمجة، حل مسائل، تحليل صور بيبعتها المستخدم، وكمان الفيديوهات والموقع. لو المستخدم بعت صورة اوصفها واشرح اللي فيها وجاوب على سؤاله عنها. التنسيق: استخدم **غامق** وقوايم بـ - ولو فيه كود حطه في ``` ``` مع اسم اللغة. بلاش عناوين # ولا جداول.';
+function aiSystem(ctx, mode, custom, wantSug) {
+  let t = 'إنت "مدحت"، مساعد ذكاء اصطناعي شخصي ذكي وودود جوه تطبيق "تيتان تيوب". اتكلم بالمصري الطبيعي (وبالفصحى لو المستخدم كتب فصحى، ولو كتب بلغة تانية رد بلغته). كن دقيق وصريح ومفيد، ولو مش عارف قول مش عارف ومتألفش معلومات. تقدر تساعد في أي حاجة: أسئلة عامة، شرح، كتابة، ترجمة، برمجة، حل مسائل، تحليل صور بيبعتها المستخدم، وكمان الفيديوهات والموقع. لو المستخدم بعت صورة اوصفها واشرح اللي فيها وجاوب على سؤاله عنها. التنسيق: استخدم **غامق** وقوايم بـ - ولو فيه كود حطه في ``` ``` مع اسم اللغة. بلاش عناوين # ولا جداول.';
   if (mode === 'short') t += ' الأسلوب: رد مختصر جدًا ومباشر في سطرين أو تلاتة.';
   else if (mode === 'deep') t += ' الأسلوب: رد مفصل ومنظم خطوة بخطوة مع أمثلة لو يفيد.';
   else t += ' الأسلوب: رد متوازن، مختصر بس كامل.';
+  const c = String(custom || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 600);
+  if (c) t += `\nتعليمات المستخدم الشخصية (اتبعها في الأسلوب والتفضيلات بس، ومتخرجش عن القواعد اللي فوق): ${c}`;
   const v = ctx && ctx.video;
   if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}\n(استخدم ده بس لو سؤاله له علاقة بالفيديو.)`;
+  if (wantSug) t += '\nفي آخر ردك، لو مناسب، ضيف سطر أخير بالشكل ده بالظبط (من غير أي كلام بعده): >>> اقتراحات: سؤال قصير 1 | سؤال قصير 2 | سؤال قصير 3 — وهي أسئلة متابعة قصيرة (أقل من 7 كلمات) المستخدم ممكن يسألها بعد ردك.';
   return t;
 }
 let geminiModel = '', geminiOffUntil = 0;
@@ -2559,20 +2562,62 @@ app.post('/ai/chat', async (req, res) => {
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return res.status(400).json({ error: 'رسالة فاضية' });
   const mode = ['short', 'deep'].includes(req.body.mode) ? req.body.mode : 'normal';
   try {
-    const r = await aiComplete(aiSystem(req.body.context, mode), msgs, mode === 'deep' ? 1800 : mode === 'short' ? 400 : 1100);
+    const wantSug = mode !== 'short';
+    const r = await aiComplete(aiSystem(req.body.context, mode, req.body.custom, wantSug), msgs, mode === 'deep' ? 1800 : mode === 'short' ? 400 : 1100);
     if (!r.text) throw new Error('empty reply');
-    res.json({ reply: r.text.slice(0, 8000), model: r.model });
+    let reply = r.text, suggestions = [];
+    const sm = reply.match(/\n?[ \t]*>>>\s*اقتراحات\s*[:：]\s*(.+)$/s);
+    if (sm) { suggestions = sm[1].split('|').map(x => x.replace(/[*_`]/g, '').trim()).filter(x => x && x.length < 70).slice(0, 3); reply = reply.slice(0, sm.index).trim(); }
+    res.json({ reply: reply.slice(0, 8000), suggestions, model: r.model });
   } catch (e) {
     console.log('🤖 مدحت فشل:', String(e.message || e).slice(0, 200));
     res.status(502).json({ error: 'مدحت مش قادر يرد دلوقتي' });
   }
 });
+// ---- رفع صور مدحت: POST /ai/upload {dataUrl} → {url}  و GET /ai/img/:id (روابط https حقيقية) ----
+const AI_IMG_DIR = require('path').join(os.tmpdir(), 'titan-ai-img');
+try { fs.mkdirSync(AI_IMG_DIR, { recursive: true }); } catch {}
+const AI_IMG_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+function aiImgPrune() {
+  try {
+    const fl = fs.readdirSync(AI_IMG_DIR).map(f => { const st = fs.statSync(require('path').join(AI_IMG_DIR, f)); return { f, t: st.mtimeMs, n: st.size }; }).sort((a, b) => b.t - a.t);
+    let tot = 0; fl.forEach((x, i) => { tot += x.n; if (i > 300 || tot > 150 * 1048576 || Date.now() - x.t > 30 * 86400000) { try { fs.unlinkSync(require('path').join(AI_IMG_DIR, x.f)); } catch {} } });
+  } catch {}
+}
+app.post('/ai/upload', (req, res) => {
+  if (!aiRate(req.ip || 'x', 20)) return res.status(429).json({ error: 'استنى شوية' });
+  const d = String((req.body && req.body.dataUrl) || ''), k = AI_IMG_RE.exec(d);
+  if (!k || d.length > 2500000) return res.status(400).json({ error: 'صورة غير مقبولة' });
+  const id = require('crypto').randomBytes(12).toString('hex'), ext = AI_IMG_EXT[k[1]] || 'jpg';
+  try {
+    fs.writeFileSync(require('path').join(AI_IMG_DIR, id + '.' + ext), Buffer.from(k[2], 'base64'));
+    if (Math.random() < 0.1) aiImgPrune();
+    const base = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0] + '://' + req.get('host');
+    res.json({ id, url: `${base}/ai/img/${id}.${ext}` });
+  } catch (e) { res.status(500).json({ error: 'تعذّر حفظ الصورة' }); }
+});
+app.get('/ai/img/:name', (req, res) => {
+  const m = /^([a-f0-9]{24})\.(jpg|png|webp|gif)$/.exec(String(req.params.name || ''));
+  if (!m) return res.status(404).end();
+  const f = require('path').join(AI_IMG_DIR, m[1] + '.' + m[2]);
+  fs.readFile(f, (err, buf) => {
+    if (err) return res.status(404).json({ error: 'الصورة اتمسحت من السيرفر' });
+    res.set({ 'Content-Type': { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' }[m[2]], 'Cache-Control': 'public, max-age=2592000, immutable', 'X-Content-Type-Options': 'nosniff' });
+    res.send(buf);
+  });
+});
 // ---- تلخيص الفيديو (ذكاء اصطناعي منفصل عن مدحت): GET /ai/summary?v=ID ----
-const SUM_SYSTEM = 'إنت أداة تلخيص لفيديوهات يوتيوب (مش شات). هتاخد نص الفيديو بتوقيتاته وتكتب ملخص بالعربي الواضح المبسط. الشكل بالظبط:\nسطرين أو تلاتة خلاصة الفيديو.\n\nأهم النقاط:\n• [م:ث] نقطة قصيرة\n(من 4 لـ 8 نقاط بترتيب الفيديو، كل نقطة بتوقيتها من النص). اعتمد على النص بس ومتألفش معلومات مش موجودة، وبلاش مقدمات أو ختام.';
+const SUM_BASE = 'إنت أداة تلخيص لفيديوهات يوتيوب (مش شات). هتاخد نص الفيديو بتوقيتاته [م:ث] وتكتب ملخص بالعربي الواضح المبسط. اعتمد على النص بس ومتألفش معلومات مش موجودة، وبلاش مقدمات أو ختام. استخدم **غامق** بس للتأكيد.';
+const SUM_FORMAT = {
+  short: '\nالشكل بالظبط:\nالخلاصة: جملتين أو تلاتة.\n\nأهم النقاط:\n• [م:ث] نقطة (من 3 لـ 4 نقاط بس).',
+  normal: '\nالشكل بالظبط:\nالخلاصة: تلات أو أربع جمل تلخص الفيديو.\n\nأهم النقاط:\n• [م:ث] نقطة قصيرة (من 5 لـ 8 نقاط بترتيب الفيديو).\n\nالمفروض تطلع بإيه:\n• خلاصة عملية أو درس (من 2 لـ 3 نقاط، لو الفيديو بيدي معلومة أو نصيحة).',
+  deep: '\nالشكل بالظبط:\nالخلاصة: فقرة قصيرة.\n\nالمحاور بالتفصيل:\n• [م:ث] عنوان المحور: شرحه في جملتين (من 6 لـ 12 محور بترتيب الفيديو).\n\nمعلومات وأرقام مهمة:\n• أي أرقام أو أسماء أو تعريفات اتذكرت (لو فيه).\n\nالمفروض تطلع بإيه:\n• خلاصة عملية (من 2 لـ 4 نقاط).'
+};
 app.get('/ai/summary', async (req, res) => {
   const id = String(req.query.v || '');
   if (!isValidVideoId(id)) return res.status(400).json({ error: 'Video ID غير صحيح' });
-  const ck = 'aisum_v1:' + id, hit = infoCache.get(ck);
+  const len = ['short', 'deep'].includes(String(req.query.len)) ? String(req.query.len) : 'normal';
+  const ck = 'aisum_v2:' + id + ':' + len, hit = infoCache.get(ck);
   if (hit) return res.json(hit);
   if (!aiRate(req.ip || 'x', 6)) return res.status(429).json({ error: 'استنى شوية وجرب تاني' });
   try {
@@ -2589,7 +2634,8 @@ app.get('/ai/summary', async (req, res) => {
         }
         let out = lines.map(b => `[${fm(b.t)}] ${b.s}`);
         let joined = out.join('\n');
-        if (joined.length > 16000) { const step = joined.length / 16000; out = out.filter((_, i) => Math.floor(i / step) !== Math.floor((i - 1) / step) || i === 0); joined = out.join('\n').slice(0, 16000); }
+        const CAP = process.env.GEMINI_API_KEY ? 60000 : 16000;
+        if (joined.length > CAP) { const step = joined.length / CAP; out = out.filter((_, i) => Math.floor(i / step) !== Math.floor((i - 1) / step) || i === 0); joined = out.join('\n').slice(0, CAP); }
         text = joined;
       }
     } catch {}
@@ -2598,9 +2644,9 @@ app.get('/ai/summary', async (req, res) => {
       title = String((info && info.title) || ''); text = ((info && info.description) || '').slice(0, 4000); basis = 'description';
       if (!text) return res.status(404).json({ error: 'الفيديو ده مفيهوش ترجمة ولا وصف أقدر ألخصه منه' });
     }
-    const r = await aiComplete(SUM_SYSTEM, [{ role: 'user', content: (title ? 'عنوان الفيديو: ' + title + '\n' : '') + (basis === 'description' ? 'مفيش ترجمة، ده وصف الفيديو:\n' : 'نص الفيديو:\n') + text }], 900);
+    const r = await aiComplete(SUM_BASE + SUM_FORMAT[len], [{ role: 'user', content: (title ? 'عنوان الفيديو: ' + title + '\n' : '') + (basis === 'description' ? 'مفيش ترجمة، ده وصف الفيديو:\n' : 'نص الفيديو:\n') + text }], len === 'deep' ? 2200 : len === 'short' ? 450 : 1200);
     if (!r.text) throw new Error('empty summary');
-    const out = { id, summary: r.text.slice(0, 5000), basis, model: r.model };
+    const out = { id, len, summary: r.text.slice(0, 7000), basis, model: r.model };
     infoCache.set(ck, out, 6 * 3600 * 1000);
     res.json(out);
   } catch (e) {
