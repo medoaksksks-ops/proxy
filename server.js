@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.20.0-MEMFIX';
+const SERVER_VERSION = '13.21.0-SUMMARY';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2498,32 +2498,78 @@ function aiSystem(ctx) {
   if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}`;
   return t;
 }
+async function aiComplete(system, msgs, maxTokens = 700) {
+  const ac = new AbortController(), to = setTimeout(() => ac.abort(), 45000);
+  try {
+    if (process.env.ANTHROPIC_API_KEY) {
+      const model = process.env.AI_MODEL || 'claude-haiku-4-5';
+      const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: msgs }) });
+      const j = await r.json(); if (!r.ok) throw new Error('anthropic ' + r.status + ' ' + JSON.stringify(j).slice(0, 200));
+      return { text: (j.content || []).map(x => x.text || '').join('').trim(), model };
+    }
+    const r = await fetch('https://text.pollinations.ai/openai', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'openai', messages: [{ role: 'system', content: system }, ...msgs], max_tokens: maxTokens }) });
+    const j = await r.json(); if (!r.ok) throw new Error('pollinations ' + r.status);
+    return { text: String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '').trim(), model: 'free' };
+  } finally { clearTimeout(to); }
+}
+function aiRate(ip, max) {
+  const now = Date.now(), k = ip + '|' + max, h = (aiHits.get(k) || []).filter(x => now - x < 60000);
+  if (h.length >= max) return false;
+  h.push(now); aiHits.set(k, h); if (aiHits.size > 5000) aiHits.clear(); return true;
+}
 app.post('/ai/chat', async (req, res) => {
-  const ip = req.ip || 'x', now = Date.now(), h = (aiHits.get(ip) || []).filter(x => now - x < 60000);
-  if (h.length >= 15) return res.status(429).json({ error: 'استنى شوية وكمل' });
-  h.push(now); aiHits.set(ip, h); if (aiHits.size > 5000) aiHits.clear();
+  if (!aiRate(req.ip || 'x', 15)) return res.status(429).json({ error: 'استنى شوية وكمل' });
   const raw = Array.isArray(req.body && req.body.messages) ? req.body.messages : [];
   const msgs = raw.slice(-12).map(m => ({ role: m && m.role === 'assistant' ? 'assistant' : 'user', content: String((m && m.content) || '').slice(0, 2000) })).filter(m => m.content);
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return res.status(400).json({ error: 'رسالة فاضية' });
-  const sys = aiSystem(req.body.context);
   try {
-    let reply = '';
-    const ac = new AbortController(), to = setTimeout(() => ac.abort(), 35000);
-    if (process.env.ANTHROPIC_API_KEY) {
-      const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model: process.env.AI_MODEL || 'claude-haiku-4-5', max_tokens: 700, system: sys, messages: msgs }) });
-      const j = await r.json(); if (!r.ok) throw new Error('anthropic ' + r.status + ' ' + JSON.stringify(j).slice(0, 200));
-      reply = (j.content || []).map(x => x.text || '').join('').trim();
-    } else {
-      const r = await fetch('https://text.pollinations.ai/openai', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'openai', messages: [{ role: 'system', content: sys }, ...msgs], max_tokens: 700 }) });
-      const j = await r.json(); if (!r.ok) throw new Error('pollinations ' + r.status);
-      reply = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '').trim();
-    }
-    clearTimeout(to);
-    if (!reply) throw new Error('empty reply');
-    res.json({ reply: reply.slice(0, 4000) });
+    const r = await aiComplete(aiSystem(req.body.context), msgs, 700);
+    if (!r.text) throw new Error('empty reply');
+    res.json({ reply: r.text.slice(0, 4000), model: r.model });
   } catch (e) {
     console.log('🤖 مدحت فشل:', String(e.message || e).slice(0, 200));
     res.status(502).json({ error: 'مدحت مش قادر يرد دلوقتي' });
+  }
+});
+// ---- تلخيص الفيديو (ذكاء اصطناعي منفصل عن مدحت): GET /ai/summary?v=ID ----
+const SUM_SYSTEM = 'إنت أداة تلخيص لفيديوهات يوتيوب (مش شات). هتاخد نص الفيديو بتوقيتاته وتكتب ملخص بالعربي الواضح المبسط. الشكل بالظبط:\nسطرين أو تلاتة خلاصة الفيديو.\n\nأهم النقاط:\n• [م:ث] نقطة قصيرة\n(من 4 لـ 8 نقاط بترتيب الفيديو، كل نقطة بتوقيتها من النص). اعتمد على النص بس ومتألفش معلومات مش موجودة، وبلاش مقدمات أو ختام.';
+app.get('/ai/summary', async (req, res) => {
+  const id = String(req.query.v || '');
+  if (!isValidVideoId(id)) return res.status(400).json({ error: 'Video ID غير صحيح' });
+  const ck = 'aisum_v1:' + id, hit = infoCache.get(ck);
+  if (hit) return res.json(hit);
+  if (!aiRate(req.ip || 'x', 6)) return res.status(429).json({ error: 'استنى شوية وجرب تاني' });
+  try {
+    let text = '', basis = 'transcript', title = '';
+    try {
+      const tr = await fetch(`http://127.0.0.1:${PORT}/transcript?v=${id}&lang=ar`, { signal: AbortSignal.timeout(40000) });
+      const j = await tr.json();
+      if (tr.ok && Array.isArray(j.segments) && j.segments.length) {
+        const fm = t => { t = Math.floor(t); const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sc = t % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sc).padStart(2, '0'); };
+        const lines = []; let bucket = null;
+        for (const sg of j.segments) {
+          if (!bucket || sg.start - bucket.t >= 20) { bucket = { t: sg.start, s: '' }; lines.push(bucket); }
+          bucket.s += (bucket.s ? ' ' : '') + sg.text;
+        }
+        let out = lines.map(b => `[${fm(b.t)}] ${b.s}`);
+        let joined = out.join('\n');
+        if (joined.length > 16000) { const step = joined.length / 16000; out = out.filter((_, i) => Math.floor(i / step) !== Math.floor((i - 1) / step) || i === 0); joined = out.join('\n').slice(0, 16000); }
+        text = joined;
+      }
+    } catch {}
+    if (!text) {
+      const info = await getVideoInfo(id);
+      title = String((info && info.title) || ''); text = ((info && info.description) || '').slice(0, 4000); basis = 'description';
+      if (!text) return res.status(404).json({ error: 'الفيديو ده مفيهوش ترجمة ولا وصف أقدر ألخصه منه' });
+    }
+    const r = await aiComplete(SUM_SYSTEM, [{ role: 'user', content: (title ? 'عنوان الفيديو: ' + title + '\n' : '') + (basis === 'description' ? 'مفيش ترجمة، ده وصف الفيديو:\n' : 'نص الفيديو:\n') + text }], 900);
+    if (!r.text) throw new Error('empty summary');
+    const out = { id, summary: r.text.slice(0, 5000), basis, model: r.model };
+    infoCache.set(ck, out, 6 * 3600 * 1000);
+    res.json(out);
+  } catch (e) {
+    console.log('🤖 تلخيص فشل:', id, String(e.message || e).slice(0, 200));
+    res.status(502).json({ error: 'تعذّر تلخيص الفيديو دلوقتي' });
   }
 });
 app.get('/search', async (req, res) => {
