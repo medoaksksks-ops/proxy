@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.23.0-GEMINI';
+const SERVER_VERSION = '13.24.0-GEMINI-FALLBACK';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2501,12 +2501,12 @@ function aiSystem(ctx, mode) {
   if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}\n(استخدم ده بس لو سؤاله له علاقة بالفيديو.)`;
   return t;
 }
-let geminiEp = 0;
+let geminiEp = 0, geminiOffUntil = 0;
 const AI_IMG_RE = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+\/=]+)$/;
 async function aiComplete(system, msgs, maxTokens = 700) {
   const ac = new AbortController(), to = setTimeout(() => ac.abort(), 55000);
   try {
-    if (process.env.GEMINI_API_KEY) {
+    if (process.env.GEMINI_API_KEY && Date.now() > geminiOffUntil) try {
       const key = process.env.GEMINI_API_KEY, model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
       const contents = msgs.map(m => { const parts = []; for (const u of (m.images || [])) { const k = AI_IMG_RE.exec(u); if (k) parts.push({ inlineData: { mimeType: k[1], data: k[2] } }); } parts.push({ text: m.content || 'اشرح الصورة' }); return { role: m.role === 'assistant' ? 'model' : 'user', parts }; });
       const body = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, generationConfig: { maxOutputTokens: maxTokens + 800, temperature: 0.7, thinkingConfig: { thinkingBudget: 0 } } });
@@ -2526,10 +2526,13 @@ async function aiComplete(system, msgs, maxTokens = 700) {
           if (text) return { text, model };
           lastErr = 'empty ' + JSON.stringify(j.promptFeedback || j.candidates && j.candidates[0] && j.candidates[0].finishReason || '').slice(0, 120); continue;
         }
-        lastErr = 'gemini ' + r.status + ' ' + JSON.stringify(j.error || j).slice(0, 200);
+        lastErr += (lastErr ? ' || ' : '') + 'gemini[' + n + '] ' + r.status + ' ' + String((j.error && j.error.message) || JSON.stringify(j)).slice(0, 140);
         if (r.status === 429 || r.status >= 500) break;
       }
       throw new Error(lastErr || 'gemini failed');
+    } catch (ge) {
+      console.log('🤖 Gemini فشل → هنكمل على الخدمة المجانية:', String(ge.message || ge).slice(0, 400));
+      if (/ 40[13] /.test(String(ge.message))) geminiOffUntil = Date.now() + 10 * 60 * 1000;   // مفتاح/صلاحية مش شغالة → متضيعش وقت كل رسالة
     }
     if (process.env.ANTHROPIC_API_KEY) {
       const model = process.env.AI_MODEL || 'claude-haiku-4-5';
