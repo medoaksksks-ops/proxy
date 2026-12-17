@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.22.0-MIDHAT-IMG';
+const SERVER_VERSION = '13.23.0-GEMINI';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2501,10 +2501,36 @@ function aiSystem(ctx, mode) {
   if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}\n(استخدم ده بس لو سؤاله له علاقة بالفيديو.)`;
   return t;
 }
+let geminiEp = 0;
 const AI_IMG_RE = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+\/=]+)$/;
 async function aiComplete(system, msgs, maxTokens = 700) {
   const ac = new AbortController(), to = setTimeout(() => ac.abort(), 55000);
   try {
+    if (process.env.GEMINI_API_KEY) {
+      const key = process.env.GEMINI_API_KEY, model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+      const contents = msgs.map(m => { const parts = []; for (const u of (m.images || [])) { const k = AI_IMG_RE.exec(u); if (k) parts.push({ inlineData: { mimeType: k[1], data: k[2] } }); } parts.push({ text: m.content || 'اشرح الصورة' }); return { role: m.role === 'assistant' ? 'model' : 'user', parts }; });
+      const body = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, generationConfig: { maxOutputTokens: maxTokens + 800, temperature: 0.7, thinkingConfig: { thinkingBudget: 0 } } });
+      const endpoints = [
+        { u: `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, h: { 'x-goog-api-key': key } },
+        { u: `https://aiplatform.googleapis.com/v1/publishers/google/models/${model}:generateContent?key=${encodeURIComponent(key)}`, h: {} }
+      ];
+      let lastErr = '';
+      const first = geminiEp;
+      for (let n = 0; n < endpoints.length; n++) {
+        const ep = endpoints[(first + n) % endpoints.length];
+        const r = await fetch(ep.u, { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', ...ep.h }, body });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok) {
+          geminiEp = (first + n) % endpoints.length;
+          const text = ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || []).map(x => x.text || '').join('').trim();
+          if (text) return { text, model };
+          lastErr = 'empty ' + JSON.stringify(j.promptFeedback || j.candidates && j.candidates[0] && j.candidates[0].finishReason || '').slice(0, 120); continue;
+        }
+        lastErr = 'gemini ' + r.status + ' ' + JSON.stringify(j.error || j).slice(0, 200);
+        if (r.status === 429 || r.status >= 500) break;
+      }
+      throw new Error(lastErr || 'gemini failed');
+    }
     if (process.env.ANTHROPIC_API_KEY) {
       const model = process.env.AI_MODEL || 'claude-haiku-4-5';
       const am = msgs.map(m => { const im = (m.images || []).map(u => { const k = AI_IMG_RE.exec(u); return k ? { type: 'image', source: { type: 'base64', media_type: k[1], data: k[2] } } : null; }).filter(Boolean); return { role: m.role, content: im.length ? [...im, { type: 'text', text: m.content || 'اشرح الصورة' }] : m.content }; });
