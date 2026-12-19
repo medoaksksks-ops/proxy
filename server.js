@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.30.0-NOVA';
+const SERVER_VERSION = '13.31.0-ACCOUNTS';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -68,7 +68,7 @@ app.use((req, res, next) => {
 });
 
 // Firebase config
-const FIREBASE_URL = process.env.FIREBASE_URL || 'https://english-73376-default-rtdb.firebaseio.com';
+const FIREBASE_URL = (process.env.FIREBASE_URL || '').replace(/\/$/, '');   // v13.31: الرابط متغير بيئة بس، مش ظاهر في الكود ولا في الردود
 const FIREBASE_SECRET = process.env.FIREBASE_SECRET || '';
 
 // CORS intentionally removed: same-origin deployment avoids browser preflight overhead.
@@ -6607,6 +6607,87 @@ app.get('/api/cookies-status', async (req, res) => {
   });
 });
 
+
+/* ==========================================================================
+ * v13.31: حسابات (اسم + باسورد) + حفظ بيانات المستخدم في Firebase من السيرفر
+ * الرابط ما بيظهرش للعميل أبدًا. الباسورد scrypt+salt، والتوكن بيتخزن كـ SHA-256 بس.
+ * ========================================================================== */
+const acHex = s => Buffer.from(String(s), 'utf8').toString('hex');
+function fbReq(method, path, body) {
+  return new Promise((resolve, reject) => {
+    if (!FIREBASE_URL) return reject(new Error('firebase-not-configured'));
+    const url = `${FIREBASE_URL}/${path}.json${FIREBASE_SECRET ? `?auth=${FIREBASE_SECRET}` : ''}`;
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const r = https.request(url, { method, timeout: 9000, agent: keepAliveAgent, headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {} }, res => {
+      let d = ''; res.on('data', c => d += c);
+      res.on('end', () => { if (res.statusCode >= 400) return reject(new Error('firebase-' + res.statusCode)); try { resolve(d ? JSON.parse(d) : null); } catch (e) { reject(e); } });
+    });
+    r.on('timeout', () => r.destroy(new Error('firebase-timeout'))); r.on('error', reject);
+    if (payload) r.write(payload); r.end();
+  });
+}
+const acRate = new Map();
+function acLimit(req, res, max = 12, win = 60000) {
+  const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim(), now = Date.now();
+  const a = (acRate.get(ip) || []).filter(t => now - t < win); a.push(now); acRate.set(ip, a);
+  if (acRate.size > 5000) for (const [k, v] of acRate) if (!v.length || now - v[v.length - 1] > win) acRate.delete(k);
+  if (a.length > max) { res.status(429).json({ error: 'محاولات كتير، استنى دقيقة وجرّب تاني' }); return false; }
+  return true;
+}
+const acHash = (pw, salt) => new Promise((ok, no) => nodeCrypto.scrypt(pw, salt, 32, { N: 16384 }, (e, k) => e ? no(e) : ok(k)));
+const acTokHash = t => nodeCrypto.createHash('sha256').update(String(t)).digest('hex');
+async function acAuth(req, res) {
+  const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (!/^[a-f0-9]{64}$/.test(t)) { res.status(401).json({ error: 'سجّل دخول الأول' }); return null; }
+  try {
+    const sid = await fbReq('GET', 'sessions/' + acTokHash(t));
+    if (!sid || !sid.u) { res.status(401).json({ error: 'الجلسة انتهت، سجّل دخول تاني' }); return null; }
+    return sid.u;
+  } catch (e) { res.status(503).json({ error: 'قاعدة البيانات مش متاحة دلوقتي' }); return null; }
+}
+app.post('/auth/enter', async (req, res) => {
+  if (!acLimit(req, res)) return;
+  const name = String((req.body && req.body.username) || '').trim().replace(/\s+/g, ' '), pw = String((req.body && req.body.password) || '');
+  if (name.length < 3 || name.length > 24 || !/^[\p{L}\p{N}_. -]+$/u.test(name)) return res.status(400).json({ error: 'الاسم من 3 لـ 24 حرف (حروف وأرقام بس)' });
+  if (pw.length < 4 || pw.length > 100) return res.status(400).json({ error: 'الباسورد 4 حروف على الأقل' });
+  const key = 'u' + acHex(name.toLowerCase());
+  try {
+    let u = await fbReq('GET', 'users/' + key), created = false;
+    if (!u) {
+      const salt = nodeCrypto.randomBytes(16).toString('hex');
+      u = { name, salt, h: (await acHash(pw, salt)).toString('hex'), at: Date.now() };
+      await fbReq('PUT', 'users/' + key, u); created = true;
+    } else {
+      const h = await acHash(pw, u.salt);
+      if (!nodeCrypto.timingSafeEqual(h, Buffer.from(u.h || '', 'hex'))) return res.status(401).json({ error: 'الباسورد غلط' });
+    }
+    const tok = nodeCrypto.randomBytes(32).toString('hex');
+    await fbReq('PUT', 'sessions/' + acTokHash(tok), { u: key, at: Date.now() });
+    res.json({ token: tok, username: u.name, created });
+  } catch (e) { log.warn('auth/enter: ' + String(e.message || e)); res.status(503).json({ error: 'مقدرتش أوصل لقاعدة البيانات، جرّب بعد شوية' }); }
+});
+app.post('/auth/logout', async (req, res) => {
+  const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (/^[a-f0-9]{64}$/.test(t)) { try { await fbReq('DELETE', 'sessions/' + acTokHash(t)); } catch {} }
+  res.json({ ok: true });
+});
+app.get('/user/data', async (req, res) => {
+  const u = await acAuth(req, res); if (!u) return;
+  try { const d = await fbReq('GET', 'userdata/' + u); res.set('Cache-Control', 'no-store'); res.json(d && d.blob ? { data: JSON.parse(d.blob), t: d.t || 0 } : { data: null, t: 0 }); }
+  catch (e) { res.status(503).json({ error: 'تعذّر تحميل بياناتك' }); }
+});
+app.put('/user/data', async (req, res) => {
+  if (!acLimit(req, res, 40)) return;
+  const u = await acAuth(req, res); if (!u) return;
+  const data = req.body && req.body.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return res.status(400).json({ error: 'بيانات غلط' });
+  const clean = {}; for (const [k, v] of Object.entries(data)) if (/^titan_[a-z0-9_]{1,40}$/.test(k) && typeof v === 'string') clean[k] = v;
+  const blob = JSON.stringify(clean);
+  if (blob.length > 950000) return res.status(413).json({ error: 'بياناتك كبيرة قوي' });
+  try { const t = Date.now(); await fbReq('PUT', 'userdata/' + u, { blob, t }); res.json({ ok: true, t }); }
+  catch (e) { res.status(503).json({ error: 'تعذّر الحفظ' }); }
+});
+
 /**
  * GET /
  */
@@ -6618,7 +6699,6 @@ app.get('/', (req, res) => {
     recommended: '/trending?region=EG&seed=dQw4w9WgXcQ',
     cookies: {
       source: '🔥 Firebase Realtime Database',
-      url: FIREBASE_URL,
       refresh: 'كل 5 دقايق في الخلفية',
       ready: cookiesReady
     },
@@ -7848,7 +7928,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   `);
   log.success(`✅ Server ready - no YouTube Data API dependency`);
   log.info(`🆕 جديد: /home (فيد بأقسام) + /video?quality=1080/1440/2160/audio + /video/qualities`);
-  log.info(`📍 Firebase: ${FIREBASE_URL}`);
+  log.info(`📍 Firebase: ${FIREBASE_URL ? 'configured' : 'NOT SET'}`);
 });
 
 
