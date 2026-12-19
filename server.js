@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.28.0-STICKERS';
+const SERVER_VERSION = '13.29.0-QFALLBACK';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -5664,6 +5664,17 @@ app.get('/video', async (req, res) => {
 
       // التشغيل الافتراضي فشل بالكامل → نرجّع السبب الحقيقي (يوتيوب رفض/خاص/محذوف) مش رسالة جودة مضللة
       if (defaultFallback) throw (fastErr || new Error('Video unavailable'));
+      // v13.29: الجودة المطلوبة فشلت → نزّل تلقائي للجودة الأقل (بدل ما العميل يستنى ويضطر يغيّرها بإيده)
+      if (!probe && !wantDirect && h > 144 && !res.headersSent) {
+        const depth = Number(req.query.fbd || 0);
+        const lower = [720, 480, 360, 240, 144].find(x => x < h);
+        if (lower && depth < 3) {
+          const u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', String(lower)); u.searchParams.set('fbd', String(depth + 1));
+          log.warn(`quality ${h}p فشلت → تحويل تلقائي لـ ${lower}p`);
+          res.setHeader('X-Requested-Quality', `${h}p`); res.setHeader('X-Quality-Fallback', `${lower}p`);
+          return res.redirect(307, u.pathname + u.search);
+        }
+      }
       // 3) مفيش مصدر حقيقي للجودة دي → خطأ واضح بدل ما نرجّع 360 بصمت
       res.setHeader('X-Requested-Quality', `${h}p`);
       return res.status(503).json({
