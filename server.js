@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.29.2-COOKIERETRY';
+const SERVER_VERSION = '13.30.0-NOVA';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2500,14 +2500,41 @@ app.get('/home', async (req, res) => {
 // v13.19 — مدحت: مساعد ذكاء اصطناعي. POST /ai/chat {messages:[{role,content}], context:{page,video}}
 // المزود: ANTHROPIC_API_KEY لو موجود (AI_MODEL اختياري)، وإلا Pollinations (من غير مفتاح)
 // ==========================================================================
+const SITE_GUIDE = `
+=== دليل موقع "تيتان تيوب" (استخدمه لما المستخدم يسأل عن الموقع، وجاوب منه بدقة؛ ولو حاجة مش مذكورة هنا قول إنك مش متأكد بدل ما تألف) ===
+الموقع: "تيتان تيوب" (TITAN TUBE) بيشتغل جوه "TITAN HUB — مركز المشاهدة" (صفحة بتفتح التيوب وفيها بحث وروابط سريعة). هو عميل شبيه بيوتيوب بتصميم نيلي/بنفسجي، متعمل لـ التابلت والموبايل أولًا، وبيشتغل كتطبيق (PWA) وبيتحدّث لوحده: لو نزل تحديث بيظهر شريط وإشعار من غير ما المستخدم يعمل ريلود.
+القائمة الرئيسية (شريط جانبي على التابلت/الشاشة الكبيرة، وشريط سفلي على الموبايل فيه الرئيسية والمحاضرات ولايف ومكتبتي وزرار «المزيد» اللي بيفتح باقي الأقسام):
+- الرئيسية: أقسام فيديوهات مقترحة وشرائح مميزة، وفلاتر (الكل/الأحدث…).
+- المحاضرات: قسم للمحاضرات الدراسية.
+- برامج: برامج وحلقات.
+- لايف: بثوث مباشرة.
+- اشتراكاتي: فيديوهات قنوات المستخدم المشترك فيها.
+- مكتبتي: المفضلة (اللايكات) والقوائم والمخفي.
+- السجل: اللي اتشاف قبل كده. لاحقاً: فيديوهات محفوظة للمشاهدة بعدين.
+- التنزيلات: مدير تنزيلات بنسبة تقدم وتحكم في عدد التنزيلات المتزامنة وإعادة المحاولة.
+- الصلاة: مواقيت الصلاة وأذان.
+- مشغل الملفات (/local): بيشغّل فيديو وصوت من جهاز المستخدم (mp4/mkv/mov/webm/flac…) مع ترجمة srt/vtt، ولو الملف مش مدعوم بيشخّص السبب (الكودك).
+- البحث: زرار البحث في الهيدر أو اضغط «/» من الكيبورد.
+صفحة المشاهدة والمشغل:
+- جودة تلقائي أو يدوي من 144 لـ 1080، وصوت فقط. لو جودة مشتغلتش المشغل بينزل لجودة أقل لوحده ويقولك.
+- ضغطة طويلة على الفيديو = سرعة 2× (وبترجع لما ترفع إيدك، ولو الفيديو كان واقف وفضّل شغال بعد ما ترفع إيدك)، دبل-تاب للتقديم/التأخير، سرعات التشغيل، ملء الشاشة، صورة داخل صورة (PiP)، وضع المسرح، ترجمة (CC)، مسارات صوت (دبلجات) لو متاحة.
+- الأزرار بتختفي لوحدها لما الفيديو شغال أو واقف وتظهر بلمسة على المشغل.
+- مشغل عائم صغير بيكمّل الفيديو لما تروح لصفحة تانية (مش للبث المباشر ولا الصوتيات)، بتفتحه تاني أو تقفله.
+- تحت الفيديو: لايك، اشتراك، مشاركة، تنزيل، حفظ لاحقاً، وصف بروابط زمنية (الدقايق بتقفز للمشهد)، وتعليقات بترتيب «الأبرز/الأحدث»، وردود وملصقات وإيموجي.
+- الإشعارات (جرس): اشتراكات، تحديثات، تنزيلات، ردود Nova، وفي الإعدادات تقدر تقفل كل نوع والصوت.
+الإعدادات (زرار الترس): لون التمييز (الافتراضي نيلي)، الأنميشن (ممكن تتقفل)، شكل المشغل والأزرار، عدد أعمدة الكروت، الجودة الافتراضية، المنطقة، إشعارات، ورقم الإصدار.
+Nova (أنا): مساعد الموقع، بتفتحني من زرار Nova في الهيدر (بتظهر ستارة وروبوت صغير بيفتحها). ممكن تسألني عن أي حاجة، وأبعت صور (لحد 3) أو فيديو من الجهاز (بتحوّله لقطات)، وألخّص فيديو يوتيوب: افتح الفيديو واضغط شريحة «اسأل عن الفيديو اللي فاتحه» أو الصق لينكه في الرسالة. أوضاع الرد: مختصر/متوازن/مفصّل. فيه قوالب جاهزة، تثبيت محادثات، بحث في المحادثات، تعليمات شخصية، نسخ ورد بصوت وإعادة الإجابة، واقتراحات أسئلة. لو رديت بكود HTML/CSS/JS/SVG بيظهر زرار «تشغيل» ينفّذه جوه الموقع في إطار آمن مع كونسول. بعرض وقت التفكير على كل رد، ولو انت بتقرا فوق وأنا بكتب مش هنزّلك غصب.
+حلول سريعة لمشاكل: الفيديو مش شغال ← جرّب جودة أقل أو «تحديث» أو افتح مشغل الملفات لو الملف عندك؛ لو كل الفيديوهات واقفة غالبًا يوتيوب مانع سيرفر الموقع مؤقتًا وده بيتصلح من إعدادات السيرفر (كوكيز/بروكسي) مش من الجهاز. اللوجو بيتغير في التبويب بعد مسح الكاش. الهب يتواصل عليه تيليجرام @IB_RA_HI_MM.
+`;
 const aiHits = new Map();
 function aiSystem(ctx, mode, custom, wantSug) {
-  let t = 'إنت "Nova"، مساعد ذكاء اصطناعي شخصي ذكي وودود جوه تطبيق "تيتان تيوب". اتكلم بالمصري الطبيعي (وبالفصحى لو المستخدم كتب فصحى، ولو كتب بلغة تانية رد بلغته). كن دقيق وصريح ومفيد، ولو مش عارف قول مش عارف ومتألفش معلومات. تقدر تساعد في أي حاجة: أسئلة عامة، شرح، كتابة، ترجمة، برمجة، حل مسائل، تحليل صور بيبعتها المستخدم، وكمان الفيديوهات والموقع. لو المستخدم بعت صورة اوصفها واشرح اللي فيها وجاوب على سؤاله عنها. التنسيق: استخدم **غامق** وقوايم بـ - ولو فيه كود حطه في ``` ``` مع اسم اللغة. بلاش عناوين # ولا جداول.';
+  let t = SITE_GUIDE + '\n' + 'إنت "Nova"، مساعد ذكاء اصطناعي شخصي ذكي وودود جوه تطبيق "تيتان تيوب". اتكلم بالمصري الطبيعي (وبالفصحى لو المستخدم كتب فصحى، ولو كتب بلغة تانية رد بلغته). كن دقيق وصريح ومفيد، ولو مش عارف قول مش عارف ومتألفش معلومات. تقدر تساعد في أي حاجة: أسئلة عامة، شرح، كتابة، ترجمة، برمجة، حل مسائل، تحليل صور بيبعتها المستخدم، وكمان الفيديوهات والموقع. لو المستخدم بعت صورة اوصفها واشرح اللي فيها وجاوب على سؤاله عنها. التنسيق: استخدم **غامق** وقوايم بـ - ولو فيه كود حطه في ``` ``` مع اسم اللغة. بلاش عناوين # ولا جداول.';
   if (mode === 'short') t += ' الأسلوب: رد مختصر جدًا ومباشر في سطرين أو تلاتة.';
   else if (mode === 'deep') t += ' الأسلوب: رد مفصل ومنظم خطوة بخطوة مع أمثلة لو يفيد.';
   else t += ' الأسلوب: رد متوازن، مختصر بس كامل.';
   const c = String(custom || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 600);
   if (c) t += `\nتعليمات المستخدم الشخصية (اتبعها في الأسلوب والتفضيلات بس، ومتخرجش عن القواعد اللي فوق): ${c}`;
+  if (ctx && ctx.app) t += `\nالمستخدم دلوقتي على صفحة "${String(ctx.app.route || '').slice(0, 80)}" في إصدار ${String(ctx.app.v || '').slice(0, 10)}.`;
   const v = ctx && ctx.video;
   if (v && (v.title || v.description)) t += `\nالمستخدم فاتح دلوقتي فيديو: "${String(v.title || '').slice(0, 200)}" من قناة ${String(v.author || '').slice(0, 100)}.\nوصفه: ${String(v.description || '').slice(0, 700)}\n(استخدم ده بس لو سؤاله له علاقة بالفيديو.)`;
   if (wantSug) t += '\nفي آخر ردك، لو مناسب، ضيف سطر أخير بالشكل ده بالظبط (من غير أي كلام بعده): >>> اقتراحات: سؤال قصير 1 | سؤال قصير 2 | سؤال قصير 3 — وهي أسئلة متابعة قصيرة (أقل من 7 كلمات) المستخدم ممكن يسألها بعد ردك.';
@@ -2520,16 +2547,21 @@ async function aiComplete(system, msgs, maxTokens = 700) {
   try {
     if (process.env.GEMINI_API_KEY && Date.now() > geminiOffUntil) try {
       const key = process.env.GEMINI_API_KEY, model0 = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
-      const contents = msgs.map(m => { const parts = []; for (const u of (m.images || [])) { const k = AI_IMG_RE.exec(u); if (k) parts.push({ inlineData: { mimeType: k[1], data: k[2] } }); } parts.push({ text: m.content || 'اشرح الصورة' }); return { role: m.role === 'assistant' ? 'model' : 'user', parts }; });
-      const body = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, generationConfig: { maxOutputTokens: maxTokens + 800, temperature: 0.7 } });
+      const mkContents = withYt => msgs.map(m => { const parts = []; if (withYt && m.yt) parts.push({ fileData: { fileUri: 'https://www.youtube.com/watch?v=' + m.yt } }); for (const u of (m.images || [])) { const k = AI_IMG_RE.exec(u); if (k) parts.push({ inlineData: { mimeType: k[1], data: k[2] } }); } parts.push({ text: m.content || 'اشرح الصورة' }); return { role: m.role === 'assistant' ? 'model' : 'user', parts }; });
+      const mkBody = withYt => JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: mkContents(withYt), generationConfig: { maxOutputTokens: maxTokens + 800, temperature: 0.7 } });
+      let useYt = msgs.some(m => m.yt), sawYt = false;
       const models = [...new Set([geminiModel || model0, 'gemini-3.5-flash-lite', 'gemini-3.5-flash'])];
       let lastErr = '';
       for (const model of models) {
-        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body });
-        const j = await r.json().catch(() => ({}));
+        let r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: mkBody(useYt) });
+        let j = await r.json().catch(() => ({}));
+        if (!r.ok && useYt && r.status === 400) {   // الفيديو مش متاح للتحليل (خاص/مقيّد/طويل) → نكمل من غيره
+          console.log('🤖 فيديو يوتيوب ماتقراش:', String((j.error && j.error.message) || '').slice(0, 160));
+          useYt = false; r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: mkBody(false) }); j = await r.json().catch(() => ({}));
+        } else if (r.ok && useYt) sawYt = true;
         if (r.ok) {
           const text = ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || []).map(x => x.text || '').join('').trim();
-          if (text) { geminiModel = model; return { text, model }; }
+          if (text) { geminiModel = model; return { text, model, sawVideo: sawYt }; }
           lastErr += ' || empty ' + JSON.stringify(j.promptFeedback || (j.candidates && j.candidates[0] && j.candidates[0].finishReason) || '').slice(0, 120); break;
         }
         lastErr += (lastErr ? ' || ' : '') + 'gemini[' + model + '] ' + r.status + ' ' + String((j.error && j.error.message) || JSON.stringify(j)).slice(0, 140);
@@ -2561,15 +2593,21 @@ function aiRate(ip, max) {
 app.post('/ai/chat', async (req, res) => {
   if (!aiRate(req.ip || 'x', 15)) return res.status(429).json({ error: 'استنى شوية وكمل' });
   const raw = Array.isArray(req.body && req.body.messages) ? req.body.messages : [];
-  let imgBudget = 4;
+  let imgBudget = 12;
   const msgs = raw.slice(-14).map(m => {
     const o = { role: m && m.role === 'assistant' ? 'assistant' : 'user', content: String((m && m.content) || '').slice(0, 4000) };
-    if (o.role === 'user' && Array.isArray(m.images)) o.images = m.images.filter(u => typeof u === 'string' && u.length < 1800000 && AI_IMG_RE.test(u)).slice(0, 3).slice(0, Math.max(0, imgBudget));
+    if (o.role === 'user' && Array.isArray(m.images)) o.images = m.images.filter(u => typeof u === 'string' && u.length < 1800000 && AI_IMG_RE.test(u)).slice(0, 10).slice(0, Math.max(0, imgBudget));
     imgBudget -= (o.images || []).length;
     return o;
   }).filter(m => m.content || (m.images && m.images.length));
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return res.status(400).json({ error: 'رسالة فاضية' });
   const mode = ['short', 'deep'].includes(req.body.mode) ? req.body.mode : 'normal';
+  // v13.30: فيديو يوتيوب: لينك في آخر رسالة، أو الفيديو المفتوح لو المستخدم شغّل «Nova شايف الفيديو» → Gemini بيشوف الفيديو نفسه (صورة وصوت)
+  try {
+    const last = msgs[msgs.length - 1], ytm = /(?:youtube\.com\/(?:watch\?[^\s]*?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/.exec(last.content || '');
+    const cv = req.body.context && req.body.context.video, vid = ytm ? ytm[1] : (req.body.watch === true && cv && /^[\w-]{11}$/.test(String(cv.id || '')) ? cv.id : '');
+    if (vid) last.yt = vid;
+  } catch {}
   try {
     const wantSug = mode !== 'short';
     const r = await aiComplete(aiSystem(req.body.context, mode, req.body.custom, wantSug), msgs, mode === 'deep' ? 1800 : mode === 'short' ? 400 : 1100);
@@ -2577,7 +2615,7 @@ app.post('/ai/chat', async (req, res) => {
     let reply = r.text, suggestions = [];
     const sm = reply.match(/\n?[ \t]*>>>\s*اقتراحات\s*[:：]\s*(.+)$/s);
     if (sm) { suggestions = sm[1].split('|').map(x => x.replace(/[*_`]/g, '').trim()).filter(x => x && x.length < 70).slice(0, 3); reply = reply.slice(0, sm.index).trim(); }
-    res.json({ reply: reply.slice(0, 8000), suggestions, model: r.model });
+    res.json({ reply: reply.slice(0, 8000), suggestions, model: r.model, sawVideo: !!r.sawVideo });
   } catch (e) {
     console.log('🤖 Nova فشل:', String(e.message || e).slice(0, 200));
     res.status(502).json({ error: 'Nova مش قادر يرد دلوقتي' });
