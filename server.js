@@ -6648,7 +6648,7 @@ async function acAuth(req, res) {
 app.post('/auth/enter', async (req, res) => {
   if (!acLimit(req, res)) return;
   const name = String((req.body && req.body.username) || '').trim().replace(/\s+/g, ' '), pw = String((req.body && req.body.password) || '');
-  if (name.length < 3 || name.length > 24 || !/^[\p{L}\p{N}_. -]+$/u.test(name)) return res.status(400).json({ error: 'الاسم من 3 لـ 24 حرف (حروف وأرقام بس)' });
+  if (name.length < 2 || name.length > 24 || !/^[\p{L}\p{N}_. -]+$/u.test(name)) return res.status(400).json({ error: 'الاسم من 2 لـ 24 حرف (حروف وأرقام بس)' });
   if (pw.length < 4 || pw.length > 100) return res.status(400).json({ error: 'الباسورد 4 حروف على الأقل' });
   const key = 'u' + acHex(name.toLowerCase());
   try {
