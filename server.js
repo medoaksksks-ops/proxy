@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.29.0-QFALLBACK';
+const SERVER_VERSION = '13.29.1-FASTAUTO';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -4193,11 +4193,15 @@ async function getFastStreamUrl(videoId, opts = {}) {
     // لو الميتاداتا الكاملة جاهزة في الكاش → روابط progressive منها فورًا من غير عملية yt-dlp تانية.
     let info = infoCache.get(`raw_info_v4_${videoId}`), infoFailed = false;
     // v13.26: المسار المباشر الأول (innertube ANDROID_VR/IOS) — من غير انتظار yt-dlp
+    let altLoaded = false;
     try {
       const alt = await getAltInfo(videoId);
       if (alt.live) throw new Error('Live stream: no progressive URL');
+      altLoaded = (alt.formats || []).length > 0;
       for (const u of altMuxedUrls(alt, 360).slice(0, 3)) { if (!(await altVerify(u))) continue; const ok = await accept(u); if (ok) return ok; }
     } catch (e) { if (/Live stream/.test(String(e.message))) throw e; }
+    // v13.29: المسار المباشر اشتغل ومفيش muxed → مفيش داعي نستنى yt-dlp (5-14 ثانية): نروح للدمج السريع علطول (زي ما 240 بتشتغل فورًا)
+    if (opts.fast && altLoaded && !info) { const e = new Error('NO_PROGRESSIVE'); e.noProgressive = true; throw e; }
     if (!info) {
       // الميتاداتا الأول (عمليتين بالتوازي وبتتكاش وبتفيد الجودات/الترجمة بعدين)
       try { info = await getVideoInfo(videoId); } catch (e) { infoFailed = true; }
@@ -5432,11 +5436,11 @@ app.get('/video/quick', async (req, res) => {
     if (wantDirect) return getDirectStreamRedirect(req, res, videoId);
 
     let url;
-    try { url = await getFastStreamUrl(videoId, { noRerun: true }); }
+    try { url = await getFastStreamUrl(videoId, { noRerun: true, fast: true }); }
     catch (e) {
       if (!e.noProgressive) throw e;
       // مفيش progressive: نكمّل بنفس الطلب على مسار الجودات (دمج فيديو+صوت 360p) بدل رحلة فشل + محاولة تانية من العميل
-      const u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', '360'); u.pathname = '/video';
+      const u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', '360'); u.searchParams.set('fast', '1'); u.pathname = '/video';
       req.url = u.pathname + u.search; req.originalUrl = req.url;
       return app.handle(req, res, () => res.status(502).json({ error: 'تعذّر تشغيل الفيديو بسرعة', retryable: true }));
     }
@@ -5553,9 +5557,11 @@ app.get('/video', async (req, res) => {
       const h = resolved.height;
       const hasFfmpeg = await hasFfmpegNow(8000);
 
-      // 1) progressive بنفس الارتفاع فقط (لو موجود)
+      const fastMode = req.query.fast === '1';
+      let altHad = false;
+      // 1) progressive بنفس الارتفاع فقط (لو موجود) — في الوضع السريع بنتخطى yt-dlp ونروح للمسار المباشر
       try {
-        const q = await getQualityStreamUrl(videoId, h);
+        const q = fastMode ? null : await getQualityStreamUrl(videoId, h);
         if (q && Math.abs(Number(q.actualHeight || h) - h) <= tol) {
           res.setHeader('X-Video-Quality', `${q.actualHeight || h}p`);
           res.setHeader('X-Requested-Quality', `${h}p`);
@@ -5581,6 +5587,7 @@ app.get('/video', async (req, res) => {
         // v13.27: المسار المباشر أولًا — muxed أو زوج فيديو+صوت، ولو الارتفاع مش موجود بنروح لأقرب واحد (بدل ما نفشل)
         try {
           const alt = await getAltInfo(videoId);
+          altHad = (alt.formats || []).length > 0;
           const hh = altNearest(alt, h);
           if (hh) {
             for (const m of altMuxedAt(alt, hh).slice(0, 2)) {
@@ -5604,6 +5611,14 @@ app.get('/video', async (req, res) => {
             }
           }
         } catch (e) { log.warn(`alt merge ${h}p: ${String(e.message || e).split('\n')[0]}`); }
+        // v13.29: الوضع السريع والمسار المباشر مفيهوش الجودة دي → جرّب أقل جودة فورًا بدل ما نستنى yt-dlp
+        if (fastMode && altHad && !probe && !res.headersSent) {
+          const depth = Number(req.query.fbd || 0), lower = [720, 480, 360, 240, 144].find(x => x < h);
+          if (lower && depth < 3) {
+            const u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', String(lower)); u.searchParams.set('fbd', String(depth + 1));
+            return res.redirect(307, u.pathname + u.search);
+          }
+        }
         try {
           const info = await getVideoInfo(videoId);
           if (info.__pending && !getAvailableQualities(info).includes(h)) await waitSettled(info, 10000);
