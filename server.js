@@ -2604,9 +2604,13 @@ app.post('/ai/chat', async (req, res) => {
   const mode = ['short', 'deep'].includes(req.body.mode) ? req.body.mode : 'normal';
   // v13.30: فيديو يوتيوب: لينك في آخر رسالة، أو الفيديو المفتوح لو المستخدم شغّل «Nova شايف الفيديو» → Gemini بيشوف الفيديو نفسه (صورة وصوت)
   try {
-    const last = msgs[msgs.length - 1], ytm = /(?:youtube\.com\/(?:watch\?[^\s]*?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/.exec(last.content || '');
-    const cv = req.body.context && req.body.context.video, vid = ytm ? ytm[1] : (req.body.watch === true && cv && /^[\w-]{11}$/.test(String(cv.id || '')) ? cv.id : '');
-    if (vid) last.yt = vid;
+    const re = /(?:youtube\.com\/(?:watch\?[^\s]*?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/;
+    // آخر لينك يوتيوب في آخر 6 رسايل من المستخدم (عشان الأسئلة التالية على نفس الفيديو تفضل شايفاه)
+    let tgt = null, vid = '';
+    for (let i = msgs.length - 1; i >= 0 && i >= msgs.length - 6; i--) { if (msgs[i].role !== 'user') continue; const m = re.exec(msgs[i].content || ''); if (m) { tgt = msgs[i]; vid = m[1]; break; } }
+    const cv = req.body.context && req.body.context.video;
+    if (!vid && req.body.watch === true && cv && /^[\w-]{11}$/.test(String(cv.id || ''))) { tgt = msgs[msgs.length - 1]; vid = cv.id; }
+    if (vid && tgt) tgt.yt = vid;
   } catch {}
   try {
     const wantSug = mode !== 'short';
