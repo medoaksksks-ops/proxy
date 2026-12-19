@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.29.1-FASTAUTO';
+const SERVER_VERSION = '13.29.2-COOKIERETRY';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -717,15 +717,24 @@ async function refreshCookies() {
       }
       fs.writeFileSync(COOKIES_PATH, content);
       lastCookiesContent = content;
-      cookiesReady = true;
+      cookiesReady = true; cookieRetryN = 0;
       feedCache.clear();
       log.success(`🍪 Cookies refreshed (${content.length} bytes)`);
     } else if (!content) {
       log.warn('⚠️  No cookies available in Firebase yet');
+      scheduleCookieRetry();
     }
   } catch (e) {
     log.error(`Cookie refresh failed: ${e.message}`);
+    scheduleCookieRetry();
   }
+}
+// v13.29.2: لو الكوكيز ماتحمّلتش (Firebase قفل الاتصال وقت التشغيل) نعيد المحاولة كل ثواني بدل ما نستنى 5 دقايق — يوتيوب بيرفض السيرفر من غيرها
+let cookieRetryN = 0, cookieRetryT = null;
+function scheduleCookieRetry() {
+  if (cookiesReady || cookieRetryT || cookieRetryN >= 40) return;
+  cookieRetryN++;
+  cookieRetryT = setTimeout(() => { cookieRetryT = null; refreshCookies().catch(() => {}); }, Math.min(15000, 2000 + cookieRetryN * 1500));
 }
 refreshCookies();
 // تحديث الكوكيز من Firebase كل 5 دقايق في الخلفية
