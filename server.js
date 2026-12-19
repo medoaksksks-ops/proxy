@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.31.0-ACCOUNTS';
+const SERVER_VERSION = '13.31.2-ACCOUNTS';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -6652,7 +6652,9 @@ app.post('/auth/enter', async (req, res) => {
   if (pw.length < 4 || pw.length > 100) return res.status(400).json({ error: 'الباسورد 4 حروف على الأقل' });
   const key = 'u' + acHex(name.toLowerCase());
   try {
-    let u = await fbReq('GET', 'users/' + key), created = false;
+    let u = await fbReq('GET', 'users/' + key), created = false; const mode = String((req.body && req.body.mode) || '');
+    if (!u && mode === 'login') return res.status(404).json({ error: 'الحساب ده مش موجود. اضغط رجوع واختار «مستخدم جديد»' });
+    if (u && mode === 'new') return res.status(409).json({ error: 'الاسم ده مستخدم قبل كده، اختار اسم تاني' });
     if (!u) {
       const salt = nodeCrypto.randomBytes(16).toString('hex');
       u = { name, salt, h: (await acHash(pw, salt)).toString('hex'), at: Date.now() };
