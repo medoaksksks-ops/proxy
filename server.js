@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.33.0-CH';
+const SERVER_VERSION = '13.34.0-NV';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2537,6 +2537,14 @@ const SITE_GUIDE = `
 - الإشعارات (جرس): اشتراكات، تحديثات، تنزيلات، ردود Nova، وفي الإعدادات تقدر تقفل كل نوع والصوت.
 الإعدادات (زرار الترس): لون التمييز (الافتراضي نيلي)، الأنميشن (ممكن تتقفل)، شكل المشغل والأزرار، عدد أعمدة الكروت، الجودة الافتراضية، المنطقة، إشعارات، ورقم الإصدار.
 Nova (أنا): مساعد الموقع، بتفتحني من زرار Nova في الهيدر (بتظهر ستارة وروبوت صغير بيفتحها). ممكن تسألني عن أي حاجة، وأبعت صور (لحد 3) أو فيديو من الجهاز (بتحوّله لقطات)، وألخّص فيديو يوتيوب: افتح الفيديو واضغط شريحة «اسأل عن الفيديو اللي فاتحه» أو الصق لينكه في الرسالة. أوضاع الرد: مختصر/متوازن/مفصّل. فيه قوالب جاهزة، تثبيت محادثات، بحث في المحادثات، تعليمات شخصية، نسخ ورد بصوت وإعادة الإجابة، واقتراحات أسئلة. لو رديت بكود HTML/CSS/JS/SVG بيظهر زرار «تشغيل» ينفّذه جوه الموقع في إطار آمن مع كونسول. بعرض وقت التفكير على كل رد، ولو انت بتقرا فوق وأنا بكتب مش هنزّلك غصب.
+آخر التحديثات (الإصدار 13.68):
+- الحساب: تسجيل دخول إجباري باسم وباسورد، وبياناتك (السجل والإعدادات والمفضلة) بتتحفظ وتتزامن بين أجهزتك.
+- القناة: عدد المشتركين، تبويب الفيديوهات والبث المباشر فيهم ترتيب (الأحدث / الرائجة / الأقدم) زي يوتيوب، وتحميل تلقائي لحد 240 فيديو، والمنشورات بصورها وتعليقاتها.
+- التعليقات: شكل فقاعات جديد، ردود مرتبة، شارة «مميّز» فوق 1000 لايك، وترجمة تلقائية للتعليقات الأجنبي.
+- المشغل: أزرار تقديم وتأخير 10 ثواني بأنميشن، وسرعة 2× بالضغط المطوّل.
+- الإعدادات: بحث جواها، وبتفتح على آخر قسم كنت فيه. قائمة النقط التلاتة على الفيديو فيها «نسخ الرابط».
+- إرسال فيديو ليّا (Nova): من أيقونة المرفقات اختار فيديو من جهازك. الشروط: أقصى حجم 10 ميجا، لازم تكون مسجّل دخول، وفيديوهين بس في اليوم لكل مستخدم. الفيديو بيترفع للسيرفر مؤقتًا وأنا بشوفه وبسمعه (صورة وصوت) وأقدر ألخّصه وأكتب اللي اتقال فيه، وبيتمسح من السيرفر تلقائي بعد 10 دقايق من الرفع. تحت الفيديو في الشات بيظهر زرار «افتحه في تبويب جديد» و«انسخ الرابط» وبيشتغلوا لحد ما يتمسح. لو حد سأل ليه الفيديو مبقاش يفتح: يبقى عدّت 10 دقايق.
+- الانترو بتاعي: بيتكلم ويعرّفك بيا، وفيه زرار تخطي وزرار كتم الصوت.
 حلول سريعة لمشاكل: الفيديو مش شغال ← جرّب جودة أقل أو «تحديث» أو افتح مشغل الملفات لو الملف عندك؛ لو كل الفيديوهات واقفة غالبًا يوتيوب مانع سيرفر الموقع مؤقتًا وده بيتصلح من إعدادات السيرفر (كوكيز/بروكسي) مش من الجهاز. اللوجو بيتغير في التبويب بعد مسح الكاش. الهب يتواصل عليه تيليجرام @IB_RA_HI_MM.
 `;
 const aiHits = new Map();
@@ -2560,10 +2568,10 @@ async function aiComplete(system, msgs, maxTokens = 700) {
   try {
     if (process.env.GEMINI_API_KEY && Date.now() > geminiOffUntil) try {
       const key = process.env.GEMINI_API_KEY, model0 = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
-      const mkContents = withYt => msgs.map(m => { const parts = []; if (withYt && m.yt) parts.push({ fileData: { fileUri: 'https://www.youtube.com/watch?v=' + m.yt } }); for (const u of (m.images || [])) { const k = AI_IMG_RE.exec(u); if (k) parts.push({ inlineData: { mimeType: k[1], data: k[2] } }); } parts.push({ text: m.content || 'اشرح الصورة' }); return { role: m.role === 'assistant' ? 'model' : 'user', parts }; });
+      const mkContents = withYt => msgs.map(m => { const parts = []; if (withYt && m.yt) parts.push({ fileData: { fileUri: 'https://www.youtube.com/watch?v=' + m.yt } }); if (m.vidFile) { try { parts.push({ inlineData: { mimeType: m.vidFile.mime, data: fs.readFileSync(m.vidFile.path).toString('base64') } }); } catch {} } for (const u of (m.vidFile ? [] : (m.images || []))) { const k = AI_IMG_RE.exec(u); if (k) parts.push({ inlineData: { mimeType: k[1], data: k[2] } }); } parts.push({ text: m.content || 'اشرح الصورة' }); return { role: m.role === 'assistant' ? 'model' : 'user', parts }; });
       const mkBody = withYt => JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: mkContents(withYt), generationConfig: { maxOutputTokens: maxTokens + 800, temperature: 0.7 } });
       let useYt = msgs.some(m => m.yt), sawYt = false;
-      const models = [...new Set([geminiModel || model0, 'gemini-3.5-flash-lite', 'gemini-3.5-flash'])];
+      const models = [...new Set([...(msgs.some(m => m.vidFile) ? ['gemini-3.5-flash'] : []), geminiModel || model0, 'gemini-3.5-flash-lite', 'gemini-3.5-flash'])];
       let lastErr = '';
       for (const model of models) {
         let r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: mkBody(useYt) });
@@ -2613,6 +2621,16 @@ app.post('/ai/chat', async (req, res) => {
     imgBudget -= (o.images || []).length;
     return o;
   }).filter(m => m.content || (m.images && m.images.length));
+  // v13.34: فيديو مرفوع (بتوكن) — Gemini بيشوفه بالصوت. الفيديو بيتمسح بعد 10 دقايق
+  let wantVid = null;
+  for (let i = raw.length - 1, k = 0; i >= 0 && k < 6; i--, k++) { const m = raw[i]; if (m && m.role !== 'assistant' && typeof m.vid === 'string' && /^[a-f0-9]{24}$/.test(m.vid)) { wantVid = m.vid; break; } }
+  if (wantVid) {
+    const meta = aiVidMeta.get(wantVid);
+    if (meta && meta.exp > Date.now()) {
+      const u = await acAuth(req, res); if (!u) return;
+      for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'user') { msgs[i].vidFile = { path: meta.path, mime: meta.mime }; break; }
+    }
+  }
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return res.status(400).json({ error: 'رسالة فاضية' });
   const mode = ['short', 'deep'].includes(req.body.mode) ? req.body.mode : 'normal';
   // v13.30: فيديو يوتيوب: لينك في آخر رسالة، أو الفيديو المفتوح لو المستخدم شغّل «Nova شايف الفيديو» → Gemini بيشوف الفيديو نفسه (صورة وصوت)
@@ -2637,6 +2655,56 @@ app.post('/ai/chat', async (req, res) => {
     console.log('🤖 Nova فشل:', String(e.message || e).slice(0, 200));
     res.status(502).json({ error: 'Nova مش قادر يرد دلوقتي' });
   }
+});
+// ---- v13.34: فيديو لـ Nova: أقصى 10MB، بتوكن بس، فيديوهين في اليوم للمستخدم، ويتمسح بعد 10 دقايق ----
+const AI_VID_DIR = require('path').join(os.tmpdir(), 'titan-ai-vid');
+const AI_VID_TTL = 10 * 60 * 1000, AI_VID_MAX = 10 * 1048576, AI_VID_DAILY = 2;
+try { fs.mkdirSync(AI_VID_DIR, { recursive: true }); for (const f of fs.readdirSync(AI_VID_DIR)) try { fs.unlinkSync(require('path').join(AI_VID_DIR, f)); } catch {} } catch {}
+const aiVidMeta = new Map(), aiVidDay = new Map();
+function aiVidSweep() {
+  const now = Date.now();
+  for (const [id, m] of aiVidMeta) if (m.exp <= now) { try { fs.unlinkSync(m.path); } catch {} aiVidMeta.delete(id); }
+  try { for (const f of fs.readdirSync(AI_VID_DIR)) { const fp = require('path').join(AI_VID_DIR, f); if (now - fs.statSync(fp).mtimeMs > AI_VID_TTL + 60000) try { fs.unlinkSync(fp); } catch {} } } catch {}
+}
+setInterval(aiVidSweep, 20000).unref();
+const aiDayKey = () => new Date(Date.now() + 2 * 3600000).toISOString().slice(0, 10);
+async function aiVidUsed(u) {
+  const day = aiDayKey(), k = u + '|' + day; let n = aiVidDay.get(k);
+  if (n == null) { try { n = +(await fbReq('GET', `vlimit/${u}/${day}`)) || 0; } catch { n = 0; } aiVidDay.set(k, n); if (aiVidDay.size > 5000) aiVidDay.clear(); }
+  return n;
+}
+async function aiVidBump(u) { const day = aiDayKey(), n = (await aiVidUsed(u)) + 1; aiVidDay.set(u + '|' + day, n); try { await fbReq('PUT', `vlimit/${u}/${day}`, n); } catch {} return n; }
+function aiVidSniff(b) {
+  if (b.length > 12 && b.toString('latin1', 4, 8) === 'ftyp') { const br = b.toString('latin1', 8, 12); return /^qt/.test(br) ? { mime: 'video/quicktime', ext: 'mov' } : /^3gp/.test(br) ? { mime: 'video/3gpp', ext: '3gp' } : { mime: 'video/mp4', ext: 'mp4' }; }
+  if (b.length > 4 && b[0] === 0x1A && b[1] === 0x45 && b[2] === 0xDF && b[3] === 0xA3) return { mime: 'video/webm', ext: 'webm' };
+  return null;
+}
+app.get('/ai/video/quota', async (req, res) => {
+  const u = await acAuth(req, res); if (!u) return;
+  res.json({ max: AI_VID_DAILY, left: Math.max(0, AI_VID_DAILY - await aiVidUsed(u)), maxMB: 10, ttlMin: 10 });
+});
+app.post('/ai/video', async (req, res, next) => {
+  const u = await acAuth(req, res); if (!u) return;
+  if (!acLimit(req, res, 8)) return;
+  if (+req.headers['content-length'] > AI_VID_MAX + 1024) return res.status(413).json({ error: 'الفيديو أكبر من 10 ميجا' });
+  if (AI_VID_DAILY - await aiVidUsed(u) <= 0) return res.status(429).json({ error: 'خلّصت الفيديوهين بتوع النهاردة، جرّب بكرة', left: 0 });
+  req._aiU = u; next();
+}, express.raw({ type: () => true, limit: AI_VID_MAX }), async (req, res) => {
+  const b = req.body;
+  if (!Buffer.isBuffer(b) || b.length < 1024) return res.status(400).json({ error: 'الفيديو فاضي' });
+  if (b.length > AI_VID_MAX) return res.status(413).json({ error: 'الفيديو أكبر من 10 ميجا' });
+  const kind = aiVidSniff(b); if (!kind) return res.status(415).json({ error: 'نوع الفيديو مش مدعوم (mp4 أو mov أو webm)' });
+  const id = require('crypto').randomBytes(12).toString('hex'), fp = require('path').join(AI_VID_DIR, id + '.' + kind.ext);
+  try { fs.writeFileSync(fp, b); } catch { return res.status(500).json({ error: 'تعذّر حفظ الفيديو' }); }
+  const exp = Date.now() + AI_VID_TTL; aiVidMeta.set(id, { path: fp, mime: kind.mime, exp, u: req._aiU });
+  const used = await aiVidBump(req._aiU);
+  const base = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0] + '://' + req.get('host');
+  res.json({ id, url: `${base}/ai/vid/${id}.${kind.ext}`, mime: kind.mime, expiresAt: exp, left: Math.max(0, AI_VID_DAILY - used) });
+});
+app.get('/ai/vid/:name', (req, res) => {
+  const m = /^([a-f0-9]{24})\.(mp4|mov|webm|3gp)$/.exec(String(req.params.name || '')); const meta = m && aiVidMeta.get(m[1]);
+  if (!meta || meta.exp <= Date.now()) return res.status(404).set('Cache-Control', 'no-store').json({ error: 'الفيديو اتمسح من السيرفر (بيتمسح بعد 10 دقايق)' });
+  res.sendFile(meta.path, { headers: { 'Content-Type': meta.mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline' } }, e => { if (e && !res.headersSent) res.status(404).end(); });
 });
 // ---- رفع صور مدحت: POST /ai/upload {dataUrl} → {url}  و GET /ai/img/:id (روابط https حقيقية) ----
 const AI_IMG_DIR = require('path').join(os.tmpdir(), 'titan-ai-img');
