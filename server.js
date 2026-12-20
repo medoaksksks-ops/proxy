@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.32.0-HLS';
+const SERVER_VERSION = '13.33.0-CH';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2134,6 +2134,7 @@ function chPickBanner(thumbs) {
   return String((ok[0] || b.sort((x, y) => w(y) - w(x))[0]).url || '').replace(/^\/\//, 'https://');
 }
 const chBannerCache = new MemoryTTLCache(300);
+const chAboutCache = new MemoryTTLCache(200);
 async function chBannerFromIt(cid) {
   const hit = chBannerCache.get(cid); if (hit !== undefined && hit !== null) return hit;
   let out = '';
@@ -2197,18 +2198,20 @@ async function getChannelTab(channelId, tab, limit = 30) {
 
 
 // ترتيب فيديوهات القناة زي يوتيوب (الأحدث / الأكثر رواجًا / الأقدم) عبر chips بتاعة تبويب الفيديوهات
-async function innertubeChannelSorted(channelId, sort, count) {
-  let data = await innertubeCall('browse', { browseId: channelId, params: 'EgZ2aWRlb3PyBgQKAjoA' }, 6000);
-  const chips = itFindAll(data, 'chipCloudChipRenderer');
-  const want = sort === 'popular' ? /popular|رائج|رواج|الأكثر/i : /oldest|الأقدم|قديم/i;
-  const chip = chips.find(c => want.test(itText(c.text))) || chips[sort === 'popular' ? 1 : 2];
-  const token = chip && chip.navigationEndpoint && chip.navigationEndpoint.continuationCommand && chip.navigationEndpoint.continuationCommand.token;
-  if (!token) return null;
+async function innertubeChannelSorted(channelId, sort, count, tabName) {
+  let data = await innertubeCall('browse', { browseId: channelId, params: tabName === 'streams' ? 'EgdzdHJlYW1z8gYECgJ6AA%3D%3D' : 'EgZ2aWRlb3PyBgQKAjoA' }, 6000);
+  const chips = [];
+  for (const c of itFindAll(data, 'chipCloudChipRenderer')) { const t = c.navigationEndpoint && c.navigationEndpoint.continuationCommand && c.navigationEndpoint.continuationCommand.token; chips.push({ text: String(itText(c.text) || ''), token: t || '' }); }
+  for (const c of itFindAll(data, 'chipViewModel')) { const t = (itFindAll(c, 'continuationCommand')[0] || {}).token; chips.push({ text: String(typeof c.text === 'string' ? c.text : itText(c.text) || ''), token: t || '' }); }
+  const want = sort === 'popular' ? /popular|رائج|رواج|الأكثر|trending|الشائع/i : /oldest|الأقدم|قديم|الاقدم/i;
+  const chip = chips.find(c => c.token && want.test(c.text)) || (chips.length >= 3 ? chips[sort === 'popular' ? 1 : 2] : null);
+  const token = chip && chip.token;
+  if (!token) { log.warn(`channel sort: مفيش chip لـ ${sort} (${chips.map(c => c.text + (c.token ? '' : '✗')).join('|') || 'مفيش chips'})`); return null; }
   data = await innertubeCall('browse', { continuation: token }, 6000);
   const items = itItems(data);
   const seen = new Set(items.map(i => i.id));
   let next = itContinuation(data);
-  for (let page = 1; items.length < count && next && page < 6; page++) {
+  for (let page = 1; items.length < count && next && page < 14; page++) {
     data = await innertubeCall('browse', { continuation: next }, 6000);
     for (const it of itItems(data)) if (!seen.has(it.id)) { seen.add(it.id); items.push(it); }
     next = itContinuation(data);
@@ -2216,6 +2219,16 @@ async function innertubeChannelSorted(channelId, sort, count) {
   return items.slice(0, count);
 }
 
+const CH_CAP = 240;
+// v13.33: عدد المشتركين — yt-dlp كتير بيرجّعه null على الـ flat-playlist فبنجيبه من innertube (about) ونحفظه
+async function chFillSubs(ch, cid) {
+  try {
+    if (!ch || ch.followers || !/^UC[\w-]{20,24}$/.test(String(cid))) return;
+    let ab = chAboutCache.get(cid);
+    if (!ab) { ab = await Promise.race([dedupe(`chabout:${cid}`, () => itChannelAbout(cid)), new Promise((_, j) => setTimeout(() => j(new Error('subs timeout')), 5000))]); chAboutCache.set(cid, ab, 30 * 60 * 1000); }
+    if (ab && ab.subscribers) ch.followers = ab.subscribers;
+  } catch (e) { log.warn(`subs ${cid}: ${String(e.message || e).split('\n')[0]}`); }
+}
 async function getChannelSorted(channelId, sort, count) {
   const cached = channelMetaCache.get(String(channelId));
   const metaP = cached ? Promise.resolve(cached) : getChannelVideos(channelId, 1).then(d => d.channel);
@@ -2229,7 +2242,7 @@ async function getChannelSorted(channelId, sort, count) {
   const channel = await metaP.catch(() => ({ id: channelId, title: 'قناة' }));
   if (!videos) {
     // رجوع: الأحدث من yt-dlp ويترتّب محليًا (تقريبي: على اللي اتجاب بس)
-    const base = await getChannelVideos(channelId, Math.min(100, Math.max(count, 60)));
+    const base = await getChannelVideos(channelId, Math.min(CH_CAP, Math.max(count, 90)));
     videos = base.videos.slice();
     if (sort === 'popular') videos.sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0)); else videos.reverse();
     approximate = true;
@@ -3629,7 +3642,7 @@ app.get('/channel', async (req, res) => {
     const pageSize = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 30);
     const tab = String(req.query.tab || 'videos').toLowerCase();
     const needed = pageNum * pageSize;
-    const poolSize = Math.min(Math.max(needed, pageSize * 2), 100);
+    const poolSize = needed <= 30 ? 30 : Math.min(Math.ceil((needed + 1) / 60) * 60, CH_CAP);
 
     // تبويب البث المباشر / القوائم
     if (tab === 'streams' || tab === 'live' || tab === 'playlists') {
@@ -3642,6 +3655,7 @@ app.get('/channel', async (req, res) => {
       if (data.channel && !data.channel.banner && String(channelId).startsWith('UC') && IT_ENABLED) { const bn = await chBannerFromIt(String(channelId)); if (bn) data.channel.banner = bn; }
       const start = (pageNum - 1) * pageSize;
       const items = (data.entries || []).slice(start, start + pageSize);
+      await chFillSubs(data.channel, channelId);
       return res.json({
         channel: data.channel,
         tab: tab === 'live' ? 'streams' : tab,
@@ -3658,7 +3672,7 @@ app.get('/channel', async (req, res) => {
     const sort = ['popular', 'oldest'].includes(sortRaw) ? sortRaw : 'latest';
     // حجم موحّد (30 على الأقل) عشان limit=1 و limit=20 يشاركوا نفس الكاش، + dedupe للطلبات المتزامنة لنفس القناة
     // (التقرير: /channel?limit=1 اتطلب لعشرات القنوات مع بعض وكل واحد شغّل yt-dlp لحد 53ث)
-    const ps = Math.max(poolSize, 30);
+    const ps = poolSize;
     const dataCacheKey = sort === 'latest' ? `channel_${channelId}_${ps}` : `channel_${channelId}_${sort}_${ps}`;
     let data = channelCache.get(dataCacheKey);
     if (!data) {
@@ -3673,7 +3687,8 @@ app.get('/channel', async (req, res) => {
     if (data.channel && !data.channel.banner && String(channelId).startsWith('UC') && IT_ENABLED) { const bn = await chBannerFromIt(String(channelId)); if (bn) data.channel.banner = bn; }
     const start = (pageNum - 1) * pageSize;
     const videos = data.videos.slice(start, start + pageSize);
-    const hasMore = data.videos.length > start + pageSize;
+    const hasMore = data.videos.length > start + pageSize || (data.videos.length >= ps && ps < CH_CAP && !data.approximate);
+    await chFillSubs(data.channel, channelId);
 
     log.success(`✅ Channel done: ${channelId} page ${pageNum} (${videos.length} نتيجة)`);
     res.json({ channel: data.channel, tab: 'videos', sort, approximate: data.approximate || undefined, page: pageNum, limit: pageSize, count: videos.length, hasMore, videos });
@@ -3863,7 +3878,11 @@ app.get('/post/comments', async (req, res) => {
         }
       }
       if (!token) return { comments: [], nextCursor: null, empty: true };
-      return await itCommentsPage('post_' + pid, token);
+      let pg = await itCommentsPage('post_' + pid, token);
+      // v13.33: أول توكن ساعات بيرجّع هيدر بس + توكن تاني للقايمة الفعلية
+      for (let k = 0; k < 2 && !pg.comments.length && !pg.disabled && pg.nextCursor; k++) pg = await itCommentsPage('post_' + pid, pg.nextCursor);
+      log.info(`💬 post comments ${pid}: n=${pg.comments.length} next=${!!pg.nextCursor}${pg.disabled ? ' disabled' : ''}`);
+      return pg;
     });
     res.set('Cache-Control', 'public, max-age=60');
     if (r.empty) return res.status(502).json({ error: 'مقدرتش ألاقي تعليقات المنشور دلوقتي', retryable: true });
@@ -3875,7 +3894,6 @@ app.get('/post/comments', async (req, res) => {
 });
 
 // v13.17: إحصائيات القناة — GET /channel/about?id=UC...
-const chAboutCache = new MemoryTTLCache(200);
 function chNum(t) {
   const x = String(t || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/,/g, '');
   const m = x.match(/([\d.]+)\s*(k|m|b|ألف|الف|مليون|مليار)?/i); if (!m) return null;
@@ -3935,12 +3953,25 @@ app.get('/channel/streams', async (req, res) => {
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 50);
   const status = String(req.query.status || 'all').toLowerCase();
-  const key = `channel-streams:${channelId}:${page}:${limit}:${status}`;
+  const sortS = ['popular', 'oldest'].includes(String(req.query.sort || '').toLowerCase()) ? String(req.query.sort).toLowerCase() : 'latest';
+  const key = `channel-streams:${channelId}:${page}:${limit}:${status}:${sortS}`;
   const cached = channelCache.get(key);
   if (cached) return res.json(cached);
   try {
     const data = await getChannelTab(channelId, 'streams', Math.min(Math.max(page * limit, 40), 100));
     let list = data.entries || [];
+    let approxS = false;
+    if (sortS !== 'latest') {
+      // v13.33: الأقدم/الرائجة للبثوث — من يوتيوب نفسه (innertube) والمباشر/القادم من yt-dlp فوق
+      const need = Math.min(Math.max(page * limit, 60), CH_CAP); let items = null;
+      if (IT_ENABLED && /^UC[\w-]{20,24}$/.test(channelId) && itBreaker.until <= Date.now()) {
+        try { const r = await innertubeChannelSorted(channelId, sortS, need, 'streams'); if (r && r.length) items = r.map(i => mapFlatEntry(i)).filter(Boolean).map(v => ({ ...v, wasLive: true, liveStatus: 'was_live' })); }
+        catch (e) { log.warn(`streams sort ${channelId}: ${String(e.message || e).split('\n')[0]}`); }
+      }
+      const live = list.filter(v => v.isLive || v.liveStatus === 'is_live' || v.liveStatus === 'is_upcoming');
+      if (items) { const ids = new Set(live.map(v => v.id)); list = [...live, ...items.filter(v => !ids.has(v.id))]; }
+      else { approxS = true; const past = list.filter(v => !live.includes(v)); past.sort((a, b) => sortS === 'popular' ? (b.viewCount || 0) - (a.viewCount || 0) : 0); if (sortS === 'oldest') past.reverse(); list = [...live, ...past]; }
+    }
     if (status === 'live') {
       list = list.filter(v => v.isLive || v.liveStatus === 'is_live');
     } else if (status === 'upcoming') {
@@ -3960,8 +3991,10 @@ app.get('/channel/streams', async (req, res) => {
       count: results.length,
       liveNow: list.filter(v => v.isLive || v.liveStatus === 'is_live').length,
       hasMore: list.length > start + limit,
+      sort: sortS, approximate: approxS || undefined,
       streams: results
     };
+    await chFillSubs(out.channel, channelId);
     channelCache.set(key, out, 60 * 1000); // لايفات: كاش دقيقة
     res.json(out);
   } catch (error) {
