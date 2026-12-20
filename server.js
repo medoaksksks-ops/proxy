@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.31.2-ACCOUNTS';
+const SERVER_VERSION = '13.32.0-HLS';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -4155,6 +4155,59 @@ async function getAltInfo(videoId) {
     return out;
   });
 }
+
+// ==========================================================================
+// v13.32 — مسار HLS (عميل iOS): الروابط دي بتتخطى قفل الـ PO Token اللي بيقفل روابط https بعد أول ~3MB
+// بنقرا الـ master playlist، نختار variant (صوت+صورة) لأقرب ارتفاع، وffmpeg بيحوّله لـ mp4 متقطّع للمتصفح.
+// ==========================================================================
+const hlsVarCache = new MemoryTTLCache(200);
+function httpGetText(url, headers = {}, timeout = 7000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { agent: keepAliveAgent, timeout, headers: { 'Accept-Encoding': 'gzip', ...headers } }, (r) => {
+      if ((r.statusCode || 0) >= 400) { r.resume(); return reject(new Error('HTTP ' + r.statusCode)); }
+      const st = String(r.headers['content-encoding'] || '').toLowerCase() === 'gzip' ? r.pipe(zlib.createGunzip()) : r;
+      const ch = []; st.on('data', c => ch.push(c)); st.on('end', () => resolve(Buffer.concat(ch).toString('utf8'))); st.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout'))); req.on('error', reject);
+  });
+}
+async function getHlsVariants(videoId) {
+  const key = `hlsv:${videoId}`;
+  const c = hlsVarCache.get(key); if (c) return c;
+  return dedupe(key, async () => {
+    const again = hlsVarCache.get(key); if (again) return again;
+    const t0 = Date.now(), ios = ALT_CLIENTS.find(x => x.name === 'ios');
+    const j = await altPlayerCall(ios, videoId, 7000);
+    const man = j && j.streamingData && j.streamingData.hlsManifestUrl;
+    const dur = Number(j && j.videoDetails && j.videoDetails.lengthSeconds) || 0;
+    const live = !!(j && j.videoDetails && j.videoDetails.isLive);
+    if (!man || live) { const e = new Error(live ? 'live' : (j && j.playabilityStatus && j.playabilityStatus.status) || 'no-hls'); throw e; }
+    const txt = await httpGetText(man, { 'User-Agent': ios.ua });
+    const lines = txt.split(/\r?\n/), vars = [], auds = {};
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/.test(l)) { const g = (l.match(/GROUP-ID="([^"]+)"/) || [])[1], u = (l.match(/URI="([^"]+)"/) || [])[1]; if (g && u && (!auds[g] || /DEFAULT=YES/.test(l))) auds[g] = u; }
+      if (l.startsWith('#EXT-X-STREAM-INF:')) {
+        const u = (lines[i + 1] || '').trim(); if (!u || u.startsWith('#')) continue;
+        const res = (l.match(/RESOLUTION=(\d+)x(\d+)/) || []), codecs = (l.match(/CODECS="([^"]+)"/) || [])[1] || '', grp = (l.match(/AUDIO="([^"]+)"/) || [])[1];
+        vars.push({ h: Number(res[2]) || 0, w: Number(res[1]) || 0, bw: Number((l.match(/[^-]BANDWIDTH=(\d+)/) || [])[1]) || 0, codecs, muxed: /mp4a|ac-3|ec-3|opus/.test(codecs), aud: grp && auds[grp] || '', url: u });
+      }
+    }
+    for (const v of vars) { rememberFormatHeaders(v.url, { 'User-Agent': ios.ua }); if (v.aud) rememberFormatHeaders(v.aud, { 'User-Agent': ios.ua }); }
+    const out = { vars: vars.filter(v => v.h && (v.muxed || v.aud)), dur };
+    log.info(`hls ${videoId}: ${out.vars.length} variants heights=${[...new Set(out.vars.map(v => v.h))].sort((a, b) => a - b).join(',')} (${Date.now() - t0}ms)`);
+    if (out.vars.length) hlsVarCache.set(key, out, 4 * 60 * 1000);
+    return out;
+  });
+}
+// أقرب variant للارتفاع المطلوب (الأعلى القريب أفضل من الأقل البعيد) — avc قبل vp9
+async function pickHlsVariant(videoId, h) {
+  const hv = await getHlsVariants(videoId);
+  if (!hv.vars.length) return null;
+  const cost = x => x < h ? (h - x) * 1.5 : (x - h);
+  const best = hv.vars.slice().sort((a, b) => cost(a.h) - cost(b.h) || (/avc1/.test(b.codecs) ? 1 : 0) - (/avc1/.test(a.codecs) ? 1 : 0) || a.bw - b.bw)[0];
+  return { ...best, dur: hv.dur };
+}
 // أفضل رابط muxed (صوت+صورة) قريب من الارتفاع المطلوب
 function altMuxedUrls(alt, h = 360) {
   return (alt.formats || []).filter(f => f.vcodec !== 'none' && f.acodec !== 'none' && f.height)
@@ -4252,7 +4305,7 @@ async function getFastStreamUrl(videoId, opts = {}) {
       for (const u of altMuxedUrls(alt, 360).slice(0, 3)) { if (!(await altVerify(u))) continue; const ok = await accept(u); if (ok) return ok; }
     } catch (e) { if (/Live stream/.test(String(e.message))) throw e; }
     // v13.29: المسار المباشر اشتغل ومفيش muxed → مفيش داعي نستنى yt-dlp (5-14 ثانية): نروح للدمج السريع علطول (زي ما 240 بتشتغل فورًا)
-    if (opts.fast && altLoaded && !info) { const e = new Error('NO_PROGRESSIVE'); e.noProgressive = true; throw e; }
+    if (opts.fast && !info && (altLoaded || Date.now() < altHealth.until)) { const e = new Error('NO_PROGRESSIVE'); e.noProgressive = true; throw e; }
     if (!info) {
       // الميتاداتا الأول (عمليتين بالتوازي وبتتكاش وبتفيد الجودات/الترجمة بعدين)
       try { info = await getVideoInfo(videoId); } catch (e) { infoFailed = true; }
@@ -5011,6 +5064,7 @@ function streamMergedLive(req, res, videoUrl, audioUrl, duration = 0, audioCopy 
       '-probesize', '600000',
       '-analyzeduration', '600000',
       '-fflags', '+nobuffer+genpts',
+      ...(/m3u8|manifest|\/hls_|\/api\/manifest/i.test(u) ? ['-allowed_extensions', 'ALL', '-protocol_whitelist', 'file,http,https,tcp,tls,crypto'] : []),
       ...(startSec > 0 ? ['-ss', String(startSec)] : []),
       '-i', u
     ];
@@ -5489,7 +5543,7 @@ app.get('/video/quick', async (req, res) => {
     let url;
     try { url = await getFastStreamUrl(videoId, { noRerun: true, fast: true }); }
     catch (e) {
-      if (!e.noProgressive) throw e;
+      if (!e.noProgressive && /Live stream/.test(String(e.message))) throw e;
       // مفيش progressive: نكمّل بنفس الطلب على مسار الجودات (دمج فيديو+صوت 360p) بدل رحلة فشل + محاولة تانية من العميل
       const u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', '360'); u.searchParams.set('fast', '1'); u.pathname = '/video';
       req.url = u.pathname + u.search; req.originalUrl = req.url;
@@ -5662,6 +5716,17 @@ app.get('/video', async (req, res) => {
             }
           }
         } catch (e) { log.warn(`alt merge ${h}p: ${String(e.message || e).split('\n')[0]}`); }
+        // v13.32: مسار HLS (iOS) — بيتخطى قفل الـ 3MB: بنستخدمه لما الروابط المباشرة فشلت أو اتقفلت
+        try {
+          const hv = await pickHlsVariant(videoId, h);
+          if (hv) {
+            if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: hv.h, mode: 'hls', resolved: true });
+            res.setHeader('X-Video-Quality', `${hv.h}p`); res.setHeader('X-Requested-Quality', `${h}p`); res.setHeader('X-Stream-Mode', 'hls-ffmpeg');
+            recordPerf('video-quality', Date.now() - requestStartedAt, true);
+            const st = Math.max(0, Number(req.query.start ?? req.query.t) || 0);
+            return streamMergedLive(req, res, hv.url, hv.muxed ? null : hv.aud, hv.dur, true, st);
+          }
+        } catch (e) { log.warn(`hls ${h}p: ${String(e.message || e).split('\n')[0]}`); }
         // v13.29: الوضع السريع والمسار المباشر مفيهوش الجودة دي → جرّب أقل جودة فورًا بدل ما نستنى yt-dlp
         if (fastMode && altHad && !probe && !res.headersSent) {
           const depth = Number(req.query.fbd || 0), lower = [720, 480, 360, 240, 144].find(x => x < h);
