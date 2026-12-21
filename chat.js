@@ -1,4 +1,5 @@
-/* v13.35 — دردشة مشفّرة (E2E) + بروفايل. السيرفر بيخزّن نص مشفّر بس: المفاتيح والمحتوى مش بيتفكوا هنا. */
+/* v13.36 — بث لحظي (SSE) + أدوار + استفتاءات + رسايل متبخرة + توثيق.
+   v13.35 — دردشة مشفّرة (E2E) + بروفايل. السيرفر بيخزّن نص مشفّر بس: المفاتيح والمحتوى مش بيتفكوا هنا. */
 module.exports = function (app, D) {
   const { fbReq, acAuth, acHash, nodeCrypto, log } = D;
   const hexName = s => Buffer.from(String(s), 'utf8').toString('hex');
@@ -9,6 +10,24 @@ module.exports = function (app, D) {
   const clean = (s, n) => String(s || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
   const mkId = () => Date.now().toString(36).padStart(9, '0') + nodeCrypto.randomBytes(3).toString('hex').slice(0, 4);
   const MAXM = 50, MAXG = 30, KEEP = 1000;
+  const VER = new Set(String(process.env.FORUM_ADMINS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));   // حسابات موثّقة (مؤسس/أدمن المنتدى)
+  if (typeof app.use === 'function') app.use((req, res, next) => {   // رؤوس أمان على كل ردود الحسابات والدردشة (HTTPS إجباري، منع التخمين، منع الكاش)
+    if (/^\/(chat|profile|e2e|auth|user)\b/.test(req.path)) { res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains'); res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'no-referrer'); }
+    next();
+  });
+  /* بث لحظي: اتصال SSE واحد لكل جهاز، السيرفر بيدفع حدث صغير (مفيهوش محتوى) أول ما حاجة تحصل */
+  const subs = new Map();
+  function emit(users, evt) { const line = 'data: ' + JSON.stringify(evt) + '\n\n'; for (const u of users) { const set = subs.get(u); if (set) for (const r of set) { try { r.write(line); } catch {} } } }
+  app.get('/chat/stream', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    res.write('retry: 3000\n\ndata: {"t":"hi"}\n\n');
+    let set = subs.get(me); if (!set) subs.set(me, set = new Set());
+    while (set.size >= 5) { const o = set.values().next().value; set.delete(o); try { o.end(); } catch {} }
+    set.add(res);
+    const hb = setInterval(() => { try { res.write(': hb\n\n'); } catch {} }, 20000);
+    req.on('close', () => { clearInterval(hb); set.delete(res); if (!set.size && subs.get(me) === set) subs.delete(me); });
+  });
   const rl = new Map();
   function ulimit(u, kind, max, win) {
     const k = kind + u, now = Date.now(), a = (rl.get(k) || []).filter(t => now - t < win); a.push(now); rl.set(k, a);
@@ -27,7 +46,7 @@ module.exports = function (app, D) {
     if (!p || !p.name) { const r = await fbReq('GET', 'users/' + u); if (!r) return null; p = Object.assign({}, p || {}, { name: r.name }); await fbReq('PATCH', 'profiles/' + u, { name: r.name }); }
     return p;
   }
-  const pub = (u, p) => ({ u, name: p.name, dn: p.dn || '', bio: p.bio || '', pub: p.pub || '', av: p.av || 0 });
+  const pub = (u, p) => ({ u, name: p.name, dn: p.dn || '', bio: p.bio || '', pub: p.pub || '', av: p.av || 0, ver: VER.has(String(p.name || '').toLowerCase()) });
   async function member(req, res, u) {
     const gid = req.params.id;
     if (!GID.test(gid)) { res.status(400).json({ error: 'محادثة غلط' }); return null; }
@@ -38,7 +57,7 @@ module.exports = function (app, D) {
   async function wipe(gid, g) {
     const o = { ['groups/' + gid]: null, ['gkeys/' + gid]: null, ['gmsgs/' + gid]: null, ['gmedia/' + gid]: null };
     for (const m of Object.keys((g && g.members) || {})) o['ugroups/' + m + '/' + gid] = null;
-    await multi(o);
+    await multi(o); emit(Object.keys((g && g.members) || {}), { t: 'gr', g: gid });
   }
 
   /* ---- بروفايل ---- */
@@ -150,7 +169,7 @@ module.exports = function (app, D) {
       for (const m of others) { const p = await profile(m); if (!p || !p.pub) return res.status(400).json({ error: 'في عضو لسه ما فعّلش الدردشة المشفّرة' }); }
       const now = Date.now(), o = { ['groups/' + gid]: { type, owner: type === 'g' ? me : '', ep: 1, meta: { iv: B.meta.iv, ct: B.meta.ct }, members: Object.fromEntries(all.map(m => [m, { r: m === me && type === 'g' ? 'o' : 'm', j: now }])), at: now, rot: false } };
       for (const m of all) { o['gkeys/' + gid + '/' + m + '/1'] = { from: me, iv: B.wraps[m].iv, ct: B.wraps[m].ct }; o['ugroups/' + m + '/' + gid] = 1; }
-      await multi(o); res.json({ id: gid });
+      await multi(o); emit(all, { t: 'gr', g: gid }); res.json({ id: gid });
     } catch (e) { fail(res, e); }
   });
   app.get('/chat/groups/:id', async (req, res) => {
@@ -162,7 +181,7 @@ module.exports = function (app, D) {
       const kk = (await fbReq('GET', 'gkeys/' + req.params.id + '/' + me)) || {}, keys = [];
       for (const [ep, w] of Object.entries(kk)) { if (!w) continue; let fp = ps[w.from]; if (!fp) fp = ps[w.from] = await profile(w.from).catch(() => null); keys.push({ ep: +ep, from: w.from, fromPub: fp ? fp.pub : '', iv: w.iv, ct: w.ct }); }
       res.set('Cache-Control', 'no-store');
-      res.json({ id: req.params.id, type: g.type, owner: g.owner || '', ep: g.ep, meta: g.meta, rot: !!g.rot, at: g.at || 0, members: ids.filter(m => ps[m]).map(m => Object.assign(pub(m, ps[m]), { role: g.members[m].r, j: g.members[m].j })), keys });
+      res.json({ id: req.params.id, type: g.type, owner: g.owner || '', ep: g.ep, meta: g.meta, rot: !!g.rot, rd: g.rd || {}, at: g.at || 0, members: ids.filter(m => ps[m]).map(m => Object.assign(pub(m, ps[m]), { role: g.members[m].r, j: g.members[m].j })), keys });
     } catch (e) { fail(res, e); }
   });
   app.post('/chat/groups/:id/rotate', async (req, res) => {
@@ -170,8 +189,11 @@ module.exports = function (app, D) {
     const me = await acAuth(req, res); if (!me) return;
     try {
       const g = await member(req, res, me); if (!g) return;
-      if (g.type !== 'g' || g.owner !== me) return res.status(403).json({ error: 'صاحب الجروب بس هو اللي يعدّل الأعضاء' });
-      const B = req.body || {}, add = [...new Set((B.add || []).filter(x => UK.test(x)))], rem = [...new Set((B.remove || []).filter(x => UK.test(x)))];
+      const role = g.members[me].r, B = req.body || {}, add = [...new Set((B.add || []).filter(x => UK.test(x)))], rem = [...new Set((B.remove || []).filter(x => UK.test(x)))];
+      if (g.type === 'dm') { if (add.length || rem.length) return res.status(403).json({ error: 'المحادثة الخاصة مفيهاش أعضاء تتغيّر' }); }
+      else if (role !== 'o' && role !== 'a') return res.status(403).json({ error: 'صاحب الجروب أو المشرفين بس هما اللي يعدّلوا الأعضاء' });
+      if (role === 'a') for (const x of rem) if (g.members[x] && g.members[x].r !== 'm') return res.status(403).json({ error: 'المشرف ميقدرش يشيل مشرف أو صاحب الجروب' });
+      if (g.owner && rem.includes(g.owner)) return res.status(400).json({ error: 'مينفعش تشيل صاحب الجروب' });
       if (+B.ep !== g.ep + 1) return res.status(409).json({ error: 'الجروب اتغيّر، حدّث وجرّب تاني', ep: g.ep });
       if (rem.includes(me)) return res.status(400).json({ error: 'مينفعش تشيل نفسك — اخرج من الجروب' });
       const fin = new Set(Object.keys(g.members)); rem.forEach(x => fin.delete(x)); add.forEach(x => fin.add(x));
@@ -183,7 +205,7 @@ module.exports = function (app, D) {
       for (const m of rem) { o['groups/' + req.params.id + '/members/' + m] = null; o['ugroups/' + m + '/' + req.params.id] = null; o['gkeys/' + req.params.id + '/' + m] = null; }
       for (const m of add) if (!g.members[m]) { o['groups/' + req.params.id + '/members/' + m] = { r: 'm', j: now }; o['ugroups/' + m + '/' + req.params.id] = 1; }
       for (const m of fin) o['gkeys/' + req.params.id + '/' + m + '/' + ep] = { from: me, iv: B.wraps[m].iv, ct: B.wraps[m].ct };
-      await multi(o); res.json({ ok: true, ep });
+      await multi(o); emit([...Object.keys(g.members), ...add], { t: 'gr', g: req.params.id }); res.json({ ok: true, ep });
     } catch (e) { fail(res, e); }
   });
   app.post('/chat/groups/:id/leave', async (req, res) => {
@@ -195,7 +217,7 @@ module.exports = function (app, D) {
       if (!rest.length) { await wipe(req.params.id, g); return res.json({ ok: true, deleted: true }); }
       const id = req.params.id, o = { ['groups/' + id + '/members/' + me]: null, ['ugroups/' + me + '/' + id]: null, ['gkeys/' + id + '/' + me]: null, ['groups/' + id + '/rot']: true };
       if (g.owner === me) { rest.sort((a, b) => (a[1].j || 0) - (b[1].j || 0)); o['groups/' + id + '/owner'] = rest[0][0]; o['groups/' + id + '/members/' + rest[0][0] + '/r'] = 'o'; }
-      await multi(o); res.json({ ok: true });
+      await multi(o); emit(Object.keys(g.members), { t: 'gr', g: id }); res.json({ ok: true });
     } catch (e) { fail(res, e); }
   });
   app.delete('/chat/groups/:id', async (req, res) => {
@@ -218,7 +240,9 @@ module.exports = function (app, D) {
       if (MID.test(after)) q = 'orderBy=%22%24key%22&startAt=%22' + after + '%22&limitToFirst=101';
       else if (MID.test(before)) q = 'orderBy=%22%24key%22&endAt=%22' + before + '%22&limitToLast=61';
       const d = (await fbReq('GET', 'gmsgs/' + req.params.id + '?' + q)) || {};
-      const list = Object.keys(d).sort().filter(k => k !== after && k !== before).map(k => Object.assign({ id: k }, d[k]));
+      const nowT = Date.now(), dead = {}; let list = Object.keys(d).sort().filter(k => k !== after && k !== before).map(k => Object.assign({ id: k }, d[k]));
+      list = list.filter(m => { if (m.x && m.x < nowT) { dead['gmsgs/' + req.params.id + '/' + m.id] = null; if (m.mid) dead['gmedia/' + req.params.id + '/' + m.mid] = null; return false; } return true; });
+      if (Object.keys(dead).length) multi(dead).catch(() => {});
       res.set('Cache-Control', 'no-store'); res.json({ ep: g.ep, msgs: list });
     } catch (e) { fail(res, e); }
   });
@@ -226,11 +250,13 @@ module.exports = function (app, D) {
     const me = await acAuth(req, res); if (!me) return;
     if (!ulimit(me, 'msg', 45, 60000)) return res.status(429).json({ error: 'بتبعت بسرعة، استنى ثواني' });
     const B = req.body || {};
-    if (!['m', 'e', 'd'].includes(B.m) || !b64ok(B.iv, 40) || !b64ok(B.ct, 14000)) return res.status(400).json({ error: 'رسالة غلط' });
+    if (!['m', 'e', 'd', 'v', 'x', 'p'].includes(B.m) || !b64ok(B.iv, 40) || !b64ok(B.ct, 14000)) return res.status(400).json({ error: 'رسالة غلط' });
     try {
       const g = await member(req, res, me); if (!g) return;
       if (+B.ep !== g.ep) return res.status(409).json({ error: 'مفاتيح الجروب اتغيّرت، جرّب تاني', ep: g.ep });
       const gid = req.params.id, id = mkId(), t = Date.now(), msg = { u: me, ep: g.ep, iv: B.iv, ct: B.ct, m: B.m, t };
+      if (B.m === 'p' && g.type === 'g' && g.members[me].r === 'm') return res.status(403).json({ error: 'التثبيت للمشرفين وصاحب الجروب بس' });
+      if (B.m === 'm' && +B.x > t + 1000 && +B.x < t + 32 * 864e5) msg.x = Math.floor(+B.x);
       const o = {};
       if (B.mid) { if (!MID.test(B.mid)) return res.status(400).json({ error: 'ملف غلط' }); const mm = await fbReq('GET', 'gmedia/' + gid + '/' + B.mid + '/u'); if (mm !== me) return res.status(400).json({ error: 'الملف مش بتاعك' }); msg.mid = B.mid; }
       if (B.m === 'd') {
@@ -242,8 +268,31 @@ module.exports = function (app, D) {
       o['gmsgs/' + gid + '/' + id] = msg;
       if (B.m === 'm') o['groups/' + gid + '/last'] = { t, u: me, id };
       await multi(o);
+      emit(Object.keys(g.members), { t: 'm', g: gid, id, k: B.m, u: me });
       if (Math.random() < 0.03) prune(gid).catch(() => {});
       res.json({ id, t });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/groups/:id/typing', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    if (!ulimit(me, 'ty', 20, 30000)) return res.json({ ok: true });
+    try { const g = await member(req, res, me); if (!g) return; emit(Object.keys(g.members).filter(x => x !== me), { t: 'ty', g: req.params.id, u: me, v: req.body && req.body.v === 'rec' ? 'rec' : 'txt' }); res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/groups/:id/read', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    const id = String((req.body && req.body.id) || ''); if (!MID.test(id)) return res.status(400).json({ error: 'رسالة غلط' });
+    if (!ulimit(me, 'rd', 40, 60000)) return res.json({ ok: true });
+    try { const g = await member(req, res, me); if (!g) return; if ((g.rd && g.rd[me] || '') >= id) return res.json({ ok: true }); await fbReq('PUT', 'groups/' + req.params.id + '/rd/' + me, id); emit(Object.keys(g.members).filter(x => x !== me), { t: 'rd', g: req.params.id, u: me, id }); res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/groups/:id/role', async (req, res) => {
+    if (!acLimit(req, res, 30, 'k8')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      const u = String((req.body && req.body.u) || ''), r = req.body && req.body.role === 'a' ? 'a' : 'm';
+      if (g.type !== 'g' || g.owner !== me) return res.status(403).json({ error: 'صاحب الجروب بس هو اللي يعيّن المشرفين' });
+      if (!g.members[u] || u === me) return res.status(400).json({ error: 'عضو غلط' });
+      await fbReq('PUT', 'groups/' + req.params.id + '/members/' + u + '/r', r); emit(Object.keys(g.members), { t: 'gr', g: req.params.id }); res.json({ ok: true });
     } catch (e) { fail(res, e); }
   });
   async function prune(gid) {
