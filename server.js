@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.34.0-NV';
+const SERVER_VERSION = '13.35.0-E2E';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -6782,9 +6782,11 @@ const acHex = s => Buffer.from(String(s), 'utf8').toString('hex');
 function fbReq(method, path, body) {
   return new Promise((resolve, reject) => {
     if (!FIREBASE_URL) return reject(new Error('firebase-not-configured'));
-    const url = `${FIREBASE_URL}/${path}.json${FIREBASE_SECRET ? `?auth=${FIREBASE_SECRET}` : ''}`;
+    const qi = path.indexOf('?'), pth = qi < 0 ? path : path.slice(0, qi), qs = qi < 0 ? '' : path.slice(qi + 1);
+    const url = `${FIREBASE_URL}/${pth}.json${[qs, FIREBASE_SECRET ? `auth=${FIREBASE_SECRET}` : ''].filter(Boolean).length ? '?' + [qs, FIREBASE_SECRET ? `auth=${FIREBASE_SECRET}` : ''].filter(Boolean).join('&') : ''}`;
     const payload = body === undefined ? null : JSON.stringify(body);
-    const r = https.request(url, { method, timeout: 9000, agent: keepAliveAgent, headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {} }, res => {
+    const isHttp = url.startsWith('http://');
+    const r = (isHttp ? require('http') : https).request(url, { method, timeout: 9000, agent: isHttp ? undefined : keepAliveAgent, headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {} }, res => {
       let d = ''; res.on('data', c => d += c);
       res.on('end', () => { if (res.statusCode >= 400) return reject(new Error('firebase-' + res.statusCode)); try { resolve(d ? JSON.parse(d) : null); } catch (e) { reject(e); } });
     });
@@ -6813,25 +6815,33 @@ async function acAuth(req, res) {
 }
 app.post('/auth/enter', async (req, res) => {
   if (!acLimit(req, res)) return;
-  const name = String((req.body && req.body.username) || '').trim().replace(/\s+/g, ' '), pw = String((req.body && req.body.password) || '');
+  const B = req.body || {};
+  const name = String(B.username || '').trim().replace(/\s+/g, ' '), pw = String(B.password || ''), dv = String(B.dv || '').toLowerCase(), up = String(B.upgrade || '').toLowerCase();
+  const isD = x => /^[a-f0-9]{64}$/.test(x);
   if (name.length < 2 || name.length > 24 || !/^[\p{L}\p{N}_. -]+$/u.test(name)) return res.status(400).json({ error: 'الاسم من 2 لـ 24 حرف (حروف وأرقام بس)' });
-  if (pw.length < 4 || pw.length > 100) return res.status(400).json({ error: 'الباسورد 4 حروف على الأقل' });
+  if (!isD(dv) && (pw.length < 4 || pw.length > 100)) return res.status(400).json({ error: 'الباسورد 4 حروف على الأقل' });
   const key = 'u' + acHex(name.toLowerCase());
   try {
-    let u = await fbReq('GET', 'users/' + key), created = false; const mode = String((req.body && req.body.mode) || '');
+    let u = await fbReq('GET', 'users/' + key), created = false; const mode = String(B.mode || '');
     if (!u && mode === 'login') return res.status(404).json({ error: 'الحساب ده مش موجود. اضغط رجوع واختار «مستخدم جديد»' });
     if (u && mode === 'new') return res.status(409).json({ error: 'الاسم ده مستخدم قبل كده، اختار اسم تاني' });
+    const same = async (x, rec) => { const h = await acHash(x, rec.salt); const o = Buffer.from(rec.h || '', 'hex'); return h.length === o.length && nodeCrypto.timingSafeEqual(h, o); };
     if (!u) {
+      if (!isD(dv)) return res.status(400).json({ error: 'حدّث الصفحة (Ctrl+F5) وجرّب تاني' });
       const salt = nodeCrypto.randomBytes(16).toString('hex');
-      u = { name, salt, h: (await acHash(pw, salt)).toString('hex'), at: Date.now() };
+      u = { name, salt, h: (await acHash(dv, salt)).toString('hex'), v: 2, at: Date.now() };
       await fbReq('PUT', 'users/' + key, u); created = true;
+    } else if (isD(dv)) {
+      if (!u.v) return res.status(401).json({ error: 'حسابك قديم — هنحدّثه', legacy: true });
+      if (!(await same(dv, u))) return res.status(401).json({ error: 'الباسورد غلط' });
     } else {
-      const h = await acHash(pw, u.salt);
-      if (!nodeCrypto.timingSafeEqual(h, Buffer.from(u.h || '', 'hex'))) return res.status(401).json({ error: 'الباسورد غلط' });
+      if (u.v) return res.status(400).json({ error: 'حدّث الصفحة (Ctrl+F5) وجرّب تاني' });
+      if (!(await same(pw, u))) return res.status(401).json({ error: 'الباسورد غلط' });
+      if (isD(up)) { const salt = nodeCrypto.randomBytes(16).toString('hex'); await fbReq('PATCH', 'users/' + key, { salt, h: (await acHash(up, salt)).toString('hex'), v: 2 }); }
     }
     const tok = nodeCrypto.randomBytes(32).toString('hex');
     await fbReq('PUT', 'sessions/' + acTokHash(tok), { u: key, at: Date.now() });
-    res.json({ token: tok, username: u.name, created });
+    res.json({ token: tok, username: u.name, created, u: key });
   } catch (e) { log.warn('auth/enter: ' + String(e.message || e)); res.status(503).json({ error: 'مقدرتش أوصل لقاعدة البيانات، جرّب بعد شوية' }); }
 });
 app.post('/auth/logout', async (req, res) => {
@@ -6855,6 +6865,8 @@ app.put('/user/data', async (req, res) => {
   try { const t = Date.now(); await fbReq('PUT', 'userdata/' + u, { blob, t }); res.json({ ok: true, t }); }
   catch (e) { res.status(503).json({ error: 'تعذّر الحفظ' }); }
 });
+
+try { require('./chat')(app, { fbReq, acAuth, acLimit, acHash, acTokHash, nodeCrypto, log }); } catch (e) { log.warn('chat module: ' + e.message); }
 
 /**
  * GET /

@@ -1,0 +1,278 @@
+/* v13.35 — دردشة مشفّرة (E2E) + بروفايل. السيرفر بيخزّن نص مشفّر بس: المفاتيح والمحتوى مش بيتفكوا هنا. */
+module.exports = function (app, D) {
+  const { fbReq, acAuth, acHash, nodeCrypto, log } = D;
+  const hexName = s => Buffer.from(String(s), 'utf8').toString('hex');
+  const UK = /^u[0-9a-f]{4,100}$/, GID = /^[dg][a-z0-9]{6,40}$/, MID = /^[0-9a-z]{10,20}$/, B64 = /^[A-Za-z0-9+/=_-]*$/;
+  const isD = x => /^[a-f0-9]{64}$/.test(String(x || ''));
+  const b64ok = (x, max) => typeof x === 'string' && x.length > 0 && x.length <= max && B64.test(x);
+  const wrapOk = w => w && b64ok(w.iv, 40) && b64ok(w.ct, 400);
+  const clean = (s, n) => String(s || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
+  const mkId = () => Date.now().toString(36).padStart(9, '0') + nodeCrypto.randomBytes(3).toString('hex').slice(0, 4);
+  const MAXM = 50, MAXG = 30, KEEP = 1000;
+  const rl = new Map();
+  function ulimit(u, kind, max, win) {
+    const k = kind + u, now = Date.now(), a = (rl.get(k) || []).filter(t => now - t < win); a.push(now); rl.set(k, a);
+    if (rl.size > 8000) for (const [x, v] of rl) if (!v.length || now - v[v.length - 1] > 120000) rl.delete(x);
+    return a.length <= max;
+  }
+  const acLimit = (req, res, max, kind) => {   // عدّاد منفصل لكل مسار، عشان الدردشة متقفلش الدخول
+    const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+    if (ulimit(ip, 'ip' + kind, max, 60000)) return true;
+    res.status(429).json({ error: 'محاولات كتير، استنى دقيقة وجرّب تاني' }); return false;
+  };
+  const multi = o => fbReq('PATCH', '', o);
+  const fail = (res, e) => { log.warn('chat: ' + String((e && e.message) || e)); res.status(503).json({ error: 'السيرفر مش قادر يوصل لقاعدة البيانات دلوقتي، جرّب تاني' }); };
+  async function profile(u) {
+    let p = await fbReq('GET', 'profiles/' + u);
+    if (!p || !p.name) { const r = await fbReq('GET', 'users/' + u); if (!r) return null; p = Object.assign({}, p || {}, { name: r.name }); await fbReq('PATCH', 'profiles/' + u, { name: r.name }); }
+    return p;
+  }
+  const pub = (u, p) => ({ u, name: p.name, dn: p.dn || '', bio: p.bio || '', pub: p.pub || '', av: p.av || 0 });
+  async function member(req, res, u) {
+    const gid = req.params.id;
+    if (!GID.test(gid)) { res.status(400).json({ error: 'محادثة غلط' }); return null; }
+    const g = await fbReq('GET', 'groups/' + gid);
+    if (!g || !g.members || !g.members[u]) { res.status(404).json({ error: 'المحادثة مش موجودة أو مش عضو فيها' }); return null; }
+    return g;
+  }
+  async function wipe(gid, g) {
+    const o = { ['groups/' + gid]: null, ['gkeys/' + gid]: null, ['gmsgs/' + gid]: null, ['gmedia/' + gid]: null };
+    for (const m of Object.keys((g && g.members) || {})) o['ugroups/' + m + '/' + gid] = null;
+    await multi(o);
+  }
+
+  /* ---- بروفايل ---- */
+  app.get('/profile', async (req, res) => {
+    const u = await acAuth(req, res); if (!u) return;
+    try { const p = await profile(u); if (!p) return res.status(404).json({ error: 'مش لاقي الحساب' }); res.set('Cache-Control', 'no-store'); res.json(pub(u, p)); } catch (e) { fail(res, e); }
+  });
+  app.put('/profile', async (req, res) => {
+    if (!acLimit(req, res, 30, 'k1')) return;
+    const u = await acAuth(req, res); if (!u) return;
+    const B = req.body || {}, o = {};
+    if (B.dn !== undefined) o.dn = clean(B.dn, 30);
+    if (B.bio !== undefined) o.bio = clean(B.bio, 160);
+    try { await profile(u); if (Object.keys(o).length) await fbReq('PATCH', 'profiles/' + u, o); res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
+  app.put('/profile/avatar', async (req, res) => {
+    if (!acLimit(req, res, 20, 'k2')) return;
+    const u = await acAuth(req, res); if (!u) return;
+    const d = req.body && req.body.d;
+    try {
+      if (d === null) { await multi({ ['avatars/' + u]: null, ['profiles/' + u + '/av']: 0 }); return res.json({ ok: true, av: 0 }); }
+      if (!b64ok(d, 120000)) return res.status(400).json({ error: 'الصورة كبيرة أو غلط' });
+      const buf = Buffer.from(d, 'base64'); if (buf.length < 100 || !(buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)) return res.status(400).json({ error: 'لازم الصورة تكون JPEG' });
+      const t = Date.now(); await profile(u);
+      await multi({ ['avatars/' + u]: { d, t }, ['profiles/' + u + '/av']: t }); res.json({ ok: true, av: t });
+    } catch (e) { fail(res, e); }
+  });
+  app.get('/avatar/:u', async (req, res) => {
+    if (!UK.test(req.params.u)) return res.sendStatus(400);
+    try { const a = await fbReq('GET', 'avatars/' + req.params.u); if (!a || !a.d) return res.sendStatus(404); res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' }); res.send(Buffer.from(a.d, 'base64')); }
+    catch (e) { res.sendStatus(503); }
+  });
+  app.post('/auth/password', async (req, res) => {
+    if (!acLimit(req, res, 6, 'k3')) return;
+    const u = await acAuth(req, res); if (!u) return;
+    const B = req.body || {};
+    if (!isD(B.old) || !isD(B.nw)) return res.status(400).json({ error: 'بيانات غلط' });
+    try {
+      const r = await fbReq('GET', 'users/' + u); if (!r || !r.v) return res.status(400).json({ error: 'حدّث حسابك الأول' });
+      const h = await acHash(B.old, r.salt), o = Buffer.from(r.h || '', 'hex');
+      if (h.length !== o.length || !nodeCrypto.timingSafeEqual(h, o)) return res.status(401).json({ error: 'الباسورد القديم غلط' });
+      const salt = nodeCrypto.randomBytes(16).toString('hex'), upd = { ['users/' + u + '/salt']: salt, ['users/' + u + '/h']: (await acHash(B.nw, salt)).toString('hex') };
+      if (b64ok(B.wrapped, 2000) && b64ok(B.iv, 40)) { upd['ekeys/' + u + '/wrapped'] = B.wrapped; upd['ekeys/' + u + '/iv'] = B.iv; }
+      await multi(upd); res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  });
+
+  /* ---- مفاتيح E2E (الخاص متغلّف بباسوردك — السيرفر مبيعرفش يفتحه) ---- */
+  app.get('/e2e/keys', async (req, res) => {
+    const u = await acAuth(req, res); if (!u) return;
+    try { const k = await fbReq('GET', 'ekeys/' + u); res.set('Cache-Control', 'no-store'); res.json(k || {}); } catch (e) { fail(res, e); }
+  });
+  app.put('/e2e/keys', async (req, res) => {
+    if (!acLimit(req, res, 10, 'k4')) return;
+    const u = await acAuth(req, res); if (!u) return;
+    const B = req.body || {};
+    if (!b64ok(B.pub, 200) || !b64ok(B.wrapped, 2000) || !b64ok(B.iv, 40)) return res.status(400).json({ error: 'مفاتيح غلط' });
+    try {
+      if (await fbReq('GET', 'ekeys/' + u)) return res.status(409).json({ error: 'عندك مفاتيح بالفعل' });
+      await profile(u);
+      await multi({ ['ekeys/' + u]: { pub: B.pub, wrapped: B.wrapped, iv: B.iv, t: Date.now() }, ['profiles/' + u + '/pub']: B.pub });
+      res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  });
+
+  /* ---- بحث عن مستخدم ---- */
+  app.get('/chat/user', async (req, res) => {
+    if (!acLimit(req, res, 60, 'k5')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    const name = String(req.query.name || '').trim().replace(/\s+/g, ' ');
+    if (name.length < 2 || name.length > 24) return res.status(400).json({ error: 'اكتب اسم المستخدم كامل' });
+    const u = 'u' + hexName(name.toLowerCase());
+    try { const p = await profile(u); if (!p) return res.status(404).json({ error: 'مفيش مستخدم بالاسم ده' }); if (!p.pub) return res.status(404).json({ error: 'المستخدم ده لسه ما فعّلش الدردشة المشفّرة (لازم يدخل الموقع مرة)' }); res.json(pub(u, p)); } catch (e) { fail(res, e); }
+  });
+
+  /* ---- المحادثات ---- */
+  app.get('/chat/groups', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const ids = Object.keys((await fbReq('GET', 'ugroups/' + me)) || {}).slice(0, MAXG);
+      const gs = await Promise.all(ids.map(id => fbReq('GET', 'groups/' + id).catch(() => null)));
+      const out = [];
+      for (let i = 0; i < ids.length; i++) {
+        const g = gs[i]; if (!g || !g.members || !g.members[me]) continue;
+        const o = { id: ids[i], type: g.type, owner: g.owner || '', ep: g.ep, meta: g.meta, last: g.last || null, rot: !!g.rot, n: Object.keys(g.members).length, at: g.at || 0 };
+        if (g.type === 'dm') { const pu = Object.keys(g.members).find(x => x !== me); if (pu) { const p = await profile(pu).catch(() => null); if (p) o.peer = pub(pu, p); } }
+        out.push(o);
+      }
+      out.sort((a, b) => ((b.last && b.last.t) || b.at) - ((a.last && a.last.t) || a.at));
+      res.set('Cache-Control', 'no-store'); res.json({ groups: out });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/groups', async (req, res) => {
+    if (!acLimit(req, res, 20, 'k6')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    const B = req.body || {}, type = B.type === 'dm' ? 'dm' : 'g';
+    const others = [...new Set((Array.isArray(B.members) ? B.members : []).filter(x => UK.test(x) && x !== me))];
+    if (type === 'dm' && others.length !== 1) return res.status(400).json({ error: 'محادثة فردية = شخص واحد' });
+    if (!others.length || others.length + 1 > MAXM) return res.status(400).json({ error: 'عدد الأعضاء غلط (لحد ' + MAXM + ')' });
+    const all = [me, ...others];
+    if (!B.meta || !b64ok(B.meta.iv, 40) || !b64ok(B.meta.ct, 600)) return res.status(400).json({ error: 'اسم المحادثة غلط' });
+    for (const m of all) if (!wrapOk(B.wraps && B.wraps[m])) return res.status(400).json({ error: 'مفاتيح ناقصة' });
+    try {
+      const gid = String(B.id || '');
+      if (type === 'dm') { if (gid !== 'd' + nodeCrypto.createHash('sha1').update([...all].sort().join('|')).digest('hex').slice(0, 24)) return res.status(400).json({ error: 'رقم المحادثة غلط' }); const ex = await fbReq('GET', 'groups/' + gid); if (ex && ex.members && ex.members[me]) { await multi({ ['ugroups/' + me + '/' + gid]: 1 }); return res.json({ id: gid, existed: true }); } }
+      else { if (!/^g[0-9a-f]{20}$/.test(gid)) return res.status(400).json({ error: 'رقم الجروب غلط' }); if (await fbReq('GET', 'groups/' + gid)) return res.status(409).json({ error: 'الرقم مستخدم، جرّب تاني' }); }
+      if (!ulimit(me, 'mk', 12, 3600000)) return res.status(429).json({ error: 'كتير قوي، استنى شوية' });
+      const mine = Object.keys((await fbReq('GET', 'ugroups/' + me)) || {}); if (mine.length >= MAXG) return res.status(400).json({ error: 'وصلت للحد الأقصى من المحادثات (' + MAXG + ')' });
+      for (const m of others) { const p = await profile(m); if (!p || !p.pub) return res.status(400).json({ error: 'في عضو لسه ما فعّلش الدردشة المشفّرة' }); }
+      const now = Date.now(), o = { ['groups/' + gid]: { type, owner: type === 'g' ? me : '', ep: 1, meta: { iv: B.meta.iv, ct: B.meta.ct }, members: Object.fromEntries(all.map(m => [m, { r: m === me && type === 'g' ? 'o' : 'm', j: now }])), at: now, rot: false } };
+      for (const m of all) { o['gkeys/' + gid + '/' + m + '/1'] = { from: me, iv: B.wraps[m].iv, ct: B.wraps[m].ct }; o['ugroups/' + m + '/' + gid] = 1; }
+      await multi(o); res.json({ id: gid });
+    } catch (e) { fail(res, e); }
+  });
+  app.get('/chat/groups/:id', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      const ids = Object.keys(g.members), ps = {};
+      await Promise.all(ids.map(async m => { ps[m] = await profile(m).catch(() => null); }));
+      const kk = (await fbReq('GET', 'gkeys/' + req.params.id + '/' + me)) || {}, keys = [];
+      for (const [ep, w] of Object.entries(kk)) { if (!w) continue; let fp = ps[w.from]; if (!fp) fp = ps[w.from] = await profile(w.from).catch(() => null); keys.push({ ep: +ep, from: w.from, fromPub: fp ? fp.pub : '', iv: w.iv, ct: w.ct }); }
+      res.set('Cache-Control', 'no-store');
+      res.json({ id: req.params.id, type: g.type, owner: g.owner || '', ep: g.ep, meta: g.meta, rot: !!g.rot, at: g.at || 0, members: ids.filter(m => ps[m]).map(m => Object.assign(pub(m, ps[m]), { role: g.members[m].r, j: g.members[m].j })), keys });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/groups/:id/rotate', async (req, res) => {
+    if (!acLimit(req, res, 30, 'k7')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type !== 'g' || g.owner !== me) return res.status(403).json({ error: 'صاحب الجروب بس هو اللي يعدّل الأعضاء' });
+      const B = req.body || {}, add = [...new Set((B.add || []).filter(x => UK.test(x)))], rem = [...new Set((B.remove || []).filter(x => UK.test(x)))];
+      if (+B.ep !== g.ep + 1) return res.status(409).json({ error: 'الجروب اتغيّر، حدّث وجرّب تاني', ep: g.ep });
+      if (rem.includes(me)) return res.status(400).json({ error: 'مينفعش تشيل نفسك — اخرج من الجروب' });
+      const fin = new Set(Object.keys(g.members)); rem.forEach(x => fin.delete(x)); add.forEach(x => fin.add(x));
+      if (fin.size > MAXM) return res.status(400).json({ error: 'الجروب لحد ' + MAXM + ' عضو' });
+      if (!B.meta || !b64ok(B.meta.iv, 40) || !b64ok(B.meta.ct, 600)) return res.status(400).json({ error: 'اسم الجروب غلط' });
+      for (const m of fin) if (!wrapOk(B.wraps && B.wraps[m])) return res.status(400).json({ error: 'مفاتيح ناقصة' });
+      for (const m of add) { if (g.members[m]) continue; const p = await profile(m); if (!p || !p.pub) return res.status(400).json({ error: 'في عضو لسه ما فعّلش الدردشة المشفّرة' }); const c = Object.keys((await fbReq('GET', 'ugroups/' + m)) || {}).length; if (c >= MAXG) return res.status(400).json({ error: 'العضو ده في محادثات كتير' }); }
+      const ep = g.ep + 1, now = Date.now(), o = { ['groups/' + req.params.id + '/ep']: ep, ['groups/' + req.params.id + '/meta']: { iv: B.meta.iv, ct: B.meta.ct }, ['groups/' + req.params.id + '/rot']: false };
+      for (const m of rem) { o['groups/' + req.params.id + '/members/' + m] = null; o['ugroups/' + m + '/' + req.params.id] = null; o['gkeys/' + req.params.id + '/' + m] = null; }
+      for (const m of add) if (!g.members[m]) { o['groups/' + req.params.id + '/members/' + m] = { r: 'm', j: now }; o['ugroups/' + m + '/' + req.params.id] = 1; }
+      for (const m of fin) o['gkeys/' + req.params.id + '/' + m + '/' + ep] = { from: me, iv: B.wraps[m].iv, ct: B.wraps[m].ct };
+      await multi(o); res.json({ ok: true, ep });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/groups/:id/leave', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type !== 'g') return res.status(400).json({ error: 'المحادثة الفردية متتسابش — بس تقدر تخفيها' });
+      const rest = Object.entries(g.members).filter(([k]) => k !== me);
+      if (!rest.length) { await wipe(req.params.id, g); return res.json({ ok: true, deleted: true }); }
+      const id = req.params.id, o = { ['groups/' + id + '/members/' + me]: null, ['ugroups/' + me + '/' + id]: null, ['gkeys/' + id + '/' + me]: null, ['groups/' + id + '/rot']: true };
+      if (g.owner === me) { rest.sort((a, b) => (a[1].j || 0) - (b[1].j || 0)); o['groups/' + id + '/owner'] = rest[0][0]; o['groups/' + id + '/members/' + rest[0][0] + '/r'] = 'o'; }
+      await multi(o); res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  });
+  app.delete('/chat/groups/:id', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type === 'dm') { const o = { ['ugroups/' + me + '/' + req.params.id]: null }; await multi(o); return res.json({ ok: true, hidden: true }); }
+      if (g.owner !== me) return res.status(403).json({ error: 'صاحب الجروب بس هو اللي يمسحه' });
+      await wipe(req.params.id, g); res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  });
+
+  /* ---- الرسايل (مشفّرة) ---- */
+  app.get('/chat/groups/:id/msgs', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      const after = String(req.query.after || ''), before = String(req.query.before || '');
+      let q = 'orderBy=%22%24key%22&limitToLast=60';
+      if (MID.test(after)) q = 'orderBy=%22%24key%22&startAt=%22' + after + '%22&limitToFirst=101';
+      else if (MID.test(before)) q = 'orderBy=%22%24key%22&endAt=%22' + before + '%22&limitToLast=61';
+      const d = (await fbReq('GET', 'gmsgs/' + req.params.id + '?' + q)) || {};
+      const list = Object.keys(d).sort().filter(k => k !== after && k !== before).map(k => Object.assign({ id: k }, d[k]));
+      res.set('Cache-Control', 'no-store'); res.json({ ep: g.ep, msgs: list });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/groups/:id/msgs', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    if (!ulimit(me, 'msg', 45, 60000)) return res.status(429).json({ error: 'بتبعت بسرعة، استنى ثواني' });
+    const B = req.body || {};
+    if (!['m', 'e', 'd'].includes(B.m) || !b64ok(B.iv, 40) || !b64ok(B.ct, 14000)) return res.status(400).json({ error: 'رسالة غلط' });
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (+B.ep !== g.ep) return res.status(409).json({ error: 'مفاتيح الجروب اتغيّرت، جرّب تاني', ep: g.ep });
+      const gid = req.params.id, id = mkId(), t = Date.now(), msg = { u: me, ep: g.ep, iv: B.iv, ct: B.ct, m: B.m, t };
+      const o = {};
+      if (B.mid) { if (!MID.test(B.mid)) return res.status(400).json({ error: 'ملف غلط' }); const mm = await fbReq('GET', 'gmedia/' + gid + '/' + B.mid + '/u'); if (mm !== me) return res.status(400).json({ error: 'الملف مش بتاعك' }); msg.mid = B.mid; }
+      if (B.m === 'd') {
+        if (!MID.test(B.del)) return res.status(400).json({ error: 'رسالة غلط' });
+        const tg = await fbReq('GET', 'gmsgs/' + gid + '/' + B.del);
+        if (tg && tg.u === me) { o['gmsgs/' + gid + '/' + B.del] = null; if (tg.mid) o['gmedia/' + gid + '/' + tg.mid] = null; }
+        msg.del = B.del;
+      }
+      o['gmsgs/' + gid + '/' + id] = msg;
+      if (B.m === 'm') o['groups/' + gid + '/last'] = { t, u: me, id };
+      await multi(o);
+      if (Math.random() < 0.03) prune(gid).catch(() => {});
+      res.json({ id, t });
+    } catch (e) { fail(res, e); }
+  });
+  async function prune(gid) {
+    const ks = Object.keys((await fbReq('GET', 'gmsgs/' + gid + '?shallow=true')) || {}).sort();
+    if (ks.length <= KEEP) return;
+    const drop = ks.slice(0, ks.length - KEEP + 100), o = {};
+    for (const k of drop) { o['gmsgs/' + gid + '/' + k] = null; }
+    const media = (await fbReq('GET', 'gmedia/' + gid + '?shallow=true')) || {};
+    const mk = Object.keys(media).sort(); if (mk.length > 400) for (const k of mk.slice(0, mk.length - 300)) o['gmedia/' + gid + '/' + k] = null;
+    await multi(o);
+  }
+  app.post('/chat/groups/:id/media', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    if (!ulimit(me, 'med', 15, 60000)) return res.status(429).json({ error: 'بتبعت ملفات بسرعة، استنى شوية' });
+    const d = req.body && req.body.d;
+    if (!b64ok(d, 2600000)) return res.status(413).json({ error: 'الملف كبير (الحد حوالي 1.9 ميجا)' });
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      const id = mkId(); await fbReq('PUT', 'gmedia/' + req.params.id + '/' + id, { d, u: me, t: Date.now() }); res.json({ id });
+    } catch (e) { fail(res, e); }
+  });
+  app.get('/chat/groups/:id/media/:mid', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    if (!MID.test(req.params.mid)) return res.status(400).json({ error: 'ملف غلط' });
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      const m = await fbReq('GET', 'gmedia/' + req.params.id + '/' + req.params.mid);
+      if (!m || !m.d) return res.status(404).json({ error: 'الملف اتمسح' });
+      res.set('Cache-Control', 'private, max-age=3600'); res.json({ d: m.d });
+    } catch (e) { fail(res, e); }
+  });
+};
