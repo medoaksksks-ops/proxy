@@ -10,7 +10,8 @@ module.exports = function (app, D) {
   const clean = (s, n) => String(s || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
   const mkId = () => Date.now().toString(36).padStart(9, '0') + nodeCrypto.randomBytes(3).toString('hex').slice(0, 4);
   const MAXM = 50, MAXG = 30, KEEP = 1000;
-  const VER = new Set(String(process.env.FORUM_ADMINS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));   // حسابات موثّقة (مؤسس/أدمن المنتدى)
+  const OWN = new Set(String(process.env.OWNER_USERS || 'hema').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));   // صاحب الموقع: حساب مميز + موثّق
+  const VER = new Set((String(process.env.FORUM_ADMINS || '') + ',' + [...OWN].join(',')).split(',').map(x => x.trim().toLowerCase()).filter(Boolean));   // حسابات موثّقة (المالك + الأدمن)
   if (typeof app.use === 'function') app.use((req, res, next) => {   // رؤوس أمان على كل ردود الحسابات والدردشة (HTTPS إجباري، منع التخمين، منع الكاش)
     if (/^\/(chat|profile|e2e|auth|user)\b/.test(req.path)) { res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains'); res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'no-referrer'); }
     next();
@@ -26,7 +27,7 @@ module.exports = function (app, D) {
     while (set.size >= 5) { const o = set.values().next().value; set.delete(o); try { o.end(); } catch {} }
     set.add(res);
     const hb = setInterval(() => { try { res.write(': hb\n\n'); } catch {} }, 20000);
-    req.on('close', () => { clearInterval(hb); set.delete(res); if (!set.size && subs.get(me) === set) subs.delete(me); });
+    req.on('close', () => { clearInterval(hb); set.delete(res); if (!set.size && subs.get(me) === set) { subs.delete(me); fbReq('PATCH', 'profiles/' + me, { ls: Date.now() }).catch(() => {}); } });
   });
   const rl = new Map();
   function ulimit(u, kind, max, win) {
@@ -46,7 +47,7 @@ module.exports = function (app, D) {
     if (!p || !p.name) { const r = await fbReq('GET', 'users/' + u); if (!r) return null; p = Object.assign({}, p || {}, { name: r.name }); await fbReq('PATCH', 'profiles/' + u, { name: r.name }); }
     return p;
   }
-  const pub = (u, p) => ({ u, name: p.name, dn: p.dn || '', bio: p.bio || '', pub: p.pub || '', av: p.av || 0, ver: VER.has(String(p.name || '').toLowerCase()) });
+  const pub = (u, p) => { const o = { u, name: p.name, dn: p.dn || '', bio: p.bio || '', pub: p.pub || '', av: p.av || 0, ver: VER.has(String(p.name || '').toLowerCase()), pm: OWN.has(String(p.name || '').toLowerCase()), hs: !!p.hs }; if (!p.hs) { const st = subs.get(u); o.on = !!(st && st.size); o.ls = p.ls || 0; } return o; };
   async function member(req, res, u) {
     const gid = req.params.id;
     if (!GID.test(gid)) { res.status(400).json({ error: 'محادثة غلط' }); return null; }
@@ -71,6 +72,7 @@ module.exports = function (app, D) {
     const B = req.body || {}, o = {};
     if (B.dn !== undefined) o.dn = clean(B.dn, 30);
     if (B.bio !== undefined) o.bio = clean(B.bio, 160);
+    if (B.hs !== undefined) o.hs = B.hs ? 1 : null;   // إخفاء آخر ظهور ومتصل الآن
     try { await profile(u); if (Object.keys(o).length) await fbReq('PATCH', 'profiles/' + u, o); res.json({ ok: true }); } catch (e) { fail(res, e); }
   });
   app.put('/profile/avatar', async (req, res) => {

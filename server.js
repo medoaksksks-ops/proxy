@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.36.0-RT';
+const SERVER_VERSION = '13.37.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -115,6 +115,54 @@ app.use((req, res, next) => {
 // req.body undefined and the server would incorrectly report "الكوكيز فارغة".
 app.use(express.text({ type: ['text/plain', 'text/*'], limit: '1mb' }));
 app.use(express.json({ limit: '4mb' }));   // v13.22: مدحت بيستقبل صور مضغوطة
+
+/* ==========================================================================
+ * v13.37: حارس السيرفر — توكن إجباري على كل المسارات + ليميت 50 طلب/ثانية + أدمن بمفتاح
+ * ========================================================================== */
+const { AsyncLocalStorage } = require('async_hooks');
+const gateAls = new AsyncLocalStorage();
+const GATE_RPS = 50, GATE_BURST = 100;
+const gateIp = req => { const a = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean); return a[a.length - 1] || req.socket.remoteAddress || 'x'; };   // آخر عنوان = اللي ضافه Railway (مش اللي العميل كتبه)
+const gateBuckets = new Map();
+function gateTake(key, rps = GATE_RPS, burst = GATE_BURST) {
+  const now = Date.now(); let b = gateBuckets.get(key); if (!b) { b = { t: now, n: burst }; gateBuckets.set(key, b); }
+  b.n = Math.min(burst, b.n + (now - b.t) / 1000 * rps); b.t = now; if (b.n < 1) return false; b.n -= 1; return true;
+}
+setInterval(() => { const now = Date.now(); for (const [k, b] of gateBuckets) if (now - b.t > 60000) gateBuckets.delete(k); }, 60000).unref();
+const GATE_PUBLIC = new Set(['/', '/health', '/auth/enter', '/auth/logout', '/admin', '/cookies', '/cookies-panel', '/favicon.ico']);
+const GATE_PUBLIC_RE = /^\/ai\/(img|vid)\/[a-f0-9]{24}\.\w{2,4}$|^\/ai\/share\/[a-z0-9]{8}$/;
+const GATE_OWNERS = new Set(String(process.env.OWNER_USERS || 'hema').split(',').map(x => x.trim().toLowerCase()).filter(Boolean).map(x => 'u' + Buffer.from(x, 'utf8').toString('hex')));
+const gateSess = new Map(), gateBad = new Map();
+const gateSafeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && require('crypto').timingSafeEqual(x, y); };
+async function gateUser(tok, ip) {
+  const h = require('crypto').createHash('sha256').update(String(tok)).digest('hex'), now = Date.now(), c = gateSess.get(h);
+  if (c && c.exp > now) return c.u;
+  if ((gateBad.get(h) || 0) > now) return null;
+  if (ip && !gateTake('miss:' + ip, 5, 30)) { const e = new Error('rate'); e.rate = true; throw e; }
+  const sd = await fbReq('GET', 'sessions/' + h);
+  if (!sd || !sd.u || now - (sd.at || 0) > 90 * 864e5) { gateBad.set(h, now + 60000); if (sd && sd.u) fbReq('DELETE', 'sessions/' + h).catch(() => {}); if (gateBad.size > 20000) gateBad.clear(); return null; }
+  gateSess.set(h, { u: sd.u, exp: now + 300000 }); if (gateSess.size > 8000) gateSess.clear();
+  return sd.u;
+}
+app.use(async (req, res, next) => {
+  if (req.method === 'OPTIONS') return next();
+  req.originalUrl = req.originalUrl.replace(/([?&])tk=[a-f0-9]+/, '$1tk=_');   // التوكن ميظهرش في اللوجات
+  const ip = gateIp(req);
+  if (!gateTake('ip:' + ip)) { res.set('Retry-After', '1'); return res.status(429).json({ error: 'طلبات كتير قوي — استنى ثانية وجرّب تاني' }); }
+  const p = req.path;
+  if (GATE_PUBLIC.has(p) || GATE_PUBLIC_RE.test(p)) return gateAls.run({ tk: '' }, next);
+  const ak = String(req.get('x-admin-key') || req.get('x-cache-admin-key') || req.query.key || '');
+  if (ak && ADMIN_SECRET && gateSafeEq(ak, ADMIN_SECRET)) { req.user = 'admin'; req.isOwner = true; req.isAdmin = true; return gateAls.run({ tk: '' }, next); }
+  const hdr = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim(), qtk = String(req.query.tk || ''), tok = hdr || qtk;
+  if (!/^[a-f0-9]{64}$/.test(tok)) return res.status(401).json({ error: 'لازم تسجّل دخول الأول', auth: true });
+  let u; try { u = await gateUser(tok, ip); } catch (e) { return e.rate ? res.status(429).json({ error: 'محاولات كتير' }) : res.status(503).json({ error: 'قاعدة البيانات مش متاحة دلوقتي' }); }
+  if (!u) return res.status(401).json({ error: 'الجلسة انتهت، سجّل دخول تاني', auth: true });
+  if (!gateTake('u:' + u)) { res.set('Retry-After', '1'); return res.status(429).json({ error: 'طلبات كتير قوي — استنى ثانية' }); }
+  req.user = u; req.isOwner = GATE_OWNERS.has(u);
+  gateAls.run({ tk: !hdr && qtk ? qtk : '' }, next);
+});
+// مسارات حسابك (سجل المشاهدة والإعجابات والمشتركين) — لصاحب الحساب بس
+app.use(['/api/me', '/api/account-feed'], (req, res, next) => req.isOwner ? next() : res.status(403).json({ error: 'المسار ده خاص بصاحب الحساب بس', owner: true }));
 
 // ضغط ردود JSON فقط (مش الفيديو) — يقلل وقت التحميل على الموبايل بوضوح
 app.use((req, res, next) => {
@@ -789,8 +837,14 @@ const IT_BASE = process.env.INNERTUBE_BASE || 'https://www.youtube.com';
 const IT_VERSION = process.env.INNERTUBE_CLIENT_VERSION || `2.${new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10).replace(/-/g, '')}.01.00`;
 const IT_KEY = process.env.INNERTUBE_API_KEY || 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 const itBreaker = { fails: 0, until: 0 };
+/* v13.37: طلبات بحساب يوتيوب (لايك/تعليق) — SAPISIDHASH من الكوكيز المحفوظة */
+function ytAuthHeaders() {
+  const ck = buildYoutubeCookieHeader(), m = /(?:^|; )(?:__Secure-3PAPISID|SAPISID)=([^;]+)/.exec(ck); if (!m) throw new Error('no-sapisid');
+  const ts = Math.floor(Date.now() / 1000), h = require('crypto').createHash('sha1').update(`${ts} ${m[1]} https://www.youtube.com`).digest('hex');
+  return { Cookie: ck, Authorization: `SAPISIDHASH ${ts}_${h}`, 'X-Goog-AuthUser': '0', 'X-Origin': 'https://www.youtube.com' };
+}
 
-function innertubeCall(endpoint, body, timeout = 4500) {
+function innertubeCall(endpoint, body, timeout = 4500, authed = false) {
   return new Promise((resolve, reject) => {
     const base = new URL(IT_BASE);
     const payload = JSON.stringify({
@@ -813,7 +867,8 @@ function innertubeCall(endpoint, body, timeout = 4500) {
         'X-Youtube-Client-Name': '1',
         'X-Youtube-Client-Version': IT_VERSION,
         'Accept-Language': 'en-US,en;q=0.9',
-        'Accept-Encoding': 'gzip'
+        'Accept-Encoding': 'gzip',
+        ...(authed ? ytAuthHeaders() : {})
       }
     }, (r) => {
       if ((r.statusCode || 0) >= 400) { r.resume(); return reject(new Error(`innertube HTTP ${r.statusCode}`)); }
@@ -3027,7 +3082,9 @@ function itParseCommentsPage(videoId, data, parentId) {
       try {
         if (!attachments.some(x => x.type === 'sticker')) {
           const seenU = new Set(attachments.map(x => x.url));
-          for (const srcs of itFindAll(pr, 'sources')) {
+          const ps = Object.assign({}, e); delete ps.avatar; delete ps.author; delete ps.toolbar;   // v13.37: نفتّش في الكيان كله (مش content بس) من غير صورة صاحب التعليق
+          try { const gj = JSON.stringify(ps), seenG = new Set(attachments.map(x => x.url)); for (const g of (gj.match(/https?:\\?\/\\?\/[^"\\\s]+?\.gif[^"\\\s]*|https?:\\?\/\\?\/[^"\\\s]*(?:giphy|tenor)[^"\\\s]*/gi) || [])) { const u = g.replace(/\\\//g, '/'); if (!seenG.has(u)) { seenG.add(u); attachments.push({ type: 'gif', url: u, w: 0, h: 0, at: -1 }); } } } catch {}
+          for (const srcs of itFindAll(ps, 'sources')) {
             const arr = (Array.isArray(srcs) ? srcs : []).filter(x => x && x.url); if (!arr.length) continue;
             const big = arr.slice().sort((x, y) => (+y.width || 0) - (+x.width || 0))[0], w = +big.width || 0;
             const u = String(big.url).replace(/^\/\//, 'https://');
@@ -3036,7 +3093,7 @@ function itParseCommentsPage(videoId, data, parentId) {
         }
         if (/sticker/i.test(JSON.stringify(pr)) && !itParseCommentsPage._stkLogged) { itParseCommentsPage._stkLogged = 1; const j = JSON.stringify(pr), i = j.search(/sticker/i); log.info('🧩 sticker sample: ' + j.slice(Math.max(0, i - 150), i + 350)); }
       } catch {}
-      const raw = JSON.stringify(pr); hasVoice = /voice|audioAttachment|audio_attach/i.test(raw);
+      const raw = JSON.stringify(e); hasVoice = /voice|audioAttachment|audio_attach|"audio"/i.test(raw.replace(/"avatar":\{[^}]*\}/g, ''));
       if ((attachments.length || hasVoice) && !itParseCommentsPage._attLogged) { itParseCommentsPage._attLogged = 1; log.info(`🧩 comment attachments sample: n=${attachments.length} types=${[...new Set(attachments.map(a => a.type))].join(',')} voice=${hasVoice} keys=${Object.keys(pr).join(',').slice(0, 160)}`); }
     } catch {}
     return {
@@ -3110,6 +3167,28 @@ async function itComments(videoId, sort, cursor) {
   return { ...page, sort };
 }
 
+/* ---- حساب صاحب الموقع: لايك / شيل اللايك / تعليق (للأونر بس — الحارس بيمنع أي حد تاني) ---- */
+const ownerOnly = (req, res) => { if (!req.isOwner) { res.status(403).json({ error: 'ده خاص بصاحب الحساب بس', owner: true }); return false; } if (!cookiesReady) { res.status(503).json({ error: 'كوكيز يوتيوب مش جاهزة على السيرفر' }); return false; } return true; };
+app.post('/api/me/like', async (req, res) => {
+  if (!ownerOnly(req, res)) return;
+  const v = String((req.body && req.body.v) || ''), act = String((req.body && req.body.action) || 'like');
+  if (!isValidVideoId(v) || !['like', 'remove', 'dislike'].includes(act)) return res.status(400).json({ error: 'طلب غلط' });
+  try { await innertubeCall('like/' + (act === 'remove' ? 'removelike' : act), { target: { videoId: v } }, 9000, true); res.json({ ok: true, action: act }); }
+  catch (e) { log.warn('me/like: ' + String(e.message || e)); res.status(502).json({ error: 'يوتيوب رفض العملية (غالباً الكوكيز أو حجب الـ IP)' }); }
+});
+app.post('/api/me/comment', async (req, res) => {
+  if (!ownerOnly(req, res)) return;
+  const v = String((req.body && req.body.v) || ''), text = String((req.body && req.body.text) || '').trim().slice(0, 9000);
+  if (!isValidVideoId(v) || !text) return res.status(400).json({ error: 'اكتب التعليق' });
+  if (!gateTake('cm:' + req.user, 0.2, 5)) return res.status(429).json({ error: 'استنى شوية بين التعليقات' });
+  try {
+    const first = await itCommentsFirstToken(v); if (!first) throw new Error('no-comments-token');
+    const page = await innertubeCall('next', { continuation: first.token }, 9000, true);
+    const cp = itFindAll(page, 'createCommentParams')[0]; if (!cp) return res.status(409).json({ error: 'التعليقات مقفولة على الفيديو ده أو مفيش صلاحية' });
+    const r = await innertubeCall('comment/create_comment', { createCommentParams: cp, commentText: text }, 12000, true);
+    res.json({ ok: true, id: (itFindAll(r, 'commentId')[0]) || '' });
+  } catch (e) { log.warn('me/comment: ' + String(e.message || e)); res.status(502).json({ error: 'يوتيوب رفض التعليق (غالباً الكوكيز أو حجب الـ IP)' }); }
+});
 app.get('/comments/replies', async (req, res) => {
   const videoId = String(req.query.v || ''), cid = String(req.query.c || req.query.id || '').slice(0, 80);
   if (!isValidVideoId(videoId) || !cid) return res.status(400).json({ error: 'الفيديو أو التعليق مش محدد' });
@@ -5454,7 +5533,8 @@ function isLiveInfo(info) {
 const HLS_ALLOWED_HOST = /(^|\.)(googlevideo\.com|youtube\.com|ytimg\.com)$/i;
 
 function hlsProxyUrl(u) {
-  return `/hls/proxy?u=${Buffer.from(String(u)).toString('base64url')}`;
+  const st = gateAls.getStore(), tk = st && st.tk;
+  return `/hls/proxy?u=${Buffer.from(String(u)).toString('base64url')}${tk ? '&tk=' + tk : ''}`;
 }
 
 function rewriteM3u8(text, baseUrl) {
@@ -6519,9 +6599,10 @@ app.post('/api/update-cookies', async (req, res) => {
 const ADMIN_SECRET = process.env.ADMIN_SECRET || process.env.CACHE_ADMIN_SECRET || '';
 
 function isAdminAuthorized(req) {
-  if (!ADMIN_SECRET) return true; // مفتوح لو مفيش سر
-  const key = req.query.key || req.get('x-admin-key') || req.get('x-cache-admin-key') || '';
-  return key === ADMIN_SECRET;
+  if (req.isAdmin) return true;
+  if (!ADMIN_SECRET) return !!req.isOwner;   // v13.37: مفيش سر = مقفول (إلا صاحب الحساب بتوكنه)
+  const key = String(req.query.key || req.get('x-admin-key') || req.get('x-cache-admin-key') || '');
+  return !!key && gateSafeEq(key, ADMIN_SECRET);
 }
 
 app.get(['/admin', '/cookies', '/cookies-panel'], (req, res) => {
@@ -6796,7 +6877,7 @@ function fbReq(method, path, body) {
 }
 const acRate = new Map();
 function acLimit(req, res, max = 12, win = 60000) {
-  const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim(), now = Date.now();
+  const ip = gateIp(req), now = Date.now();
   const a = (acRate.get(ip) || []).filter(t => now - t < win); a.push(now); acRate.set(ip, a);
   if (acRate.size > 5000) for (const [k, v] of acRate) if (!v.length || now - v[v.length - 1] > win) acRate.delete(k);
   if (a.length > max) { res.status(429).json({ error: 'محاولات كتير، استنى دقيقة وجرّب تاني' }); return false; }
@@ -6805,13 +6886,11 @@ function acLimit(req, res, max = 12, win = 60000) {
 const acHash = (pw, salt) => new Promise((ok, no) => nodeCrypto.scrypt(pw, salt, 32, { N: 16384 }, (e, k) => e ? no(e) : ok(k)));
 const acTokHash = t => nodeCrypto.createHash('sha256').update(String(t)).digest('hex');
 async function acAuth(req, res) {
-  const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (req.user && req.user !== 'admin') return req.user;   // الحارس اتحقق من التوكن بالفعل
+  const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(req.query.tk || '');
   if (!/^[a-f0-9]{64}$/.test(t)) { res.status(401).json({ error: 'سجّل دخول الأول' }); return null; }
-  try {
-    const sid = await fbReq('GET', 'sessions/' + acTokHash(t));
-    if (!sid || !sid.u) { res.status(401).json({ error: 'الجلسة انتهت، سجّل دخول تاني' }); return null; }
-    return sid.u;
-  } catch (e) { res.status(503).json({ error: 'قاعدة البيانات مش متاحة دلوقتي' }); return null; }
+  try { const u = await gateUser(t, gateIp(req)); if (!u) { res.status(401).json({ error: 'الجلسة انتهت، سجّل دخول تاني' }); return null; } return u; }
+  catch (e) { res.status(e.rate ? 429 : 503).json({ error: e.rate ? 'محاولات كتير' : 'قاعدة البيانات مش متاحة دلوقتي' }); return null; }
 }
 app.post('/auth/enter', async (req, res) => {
   if (!acLimit(req, res)) return;
@@ -6827,6 +6906,7 @@ app.post('/auth/enter', async (req, res) => {
     if (u && mode === 'new') return res.status(409).json({ error: 'الاسم ده مستخدم قبل كده، اختار اسم تاني' });
     const same = async (x, rec) => { const h = await acHash(x, rec.salt); const o = Buffer.from(rec.h || '', 'hex'); return h.length === o.length && nodeCrypto.timingSafeEqual(h, o); };
     if (!u) {
+      if (!gateTake('mk:' + gateIp(req), 4 / 3600, 4)) return res.status(429).json({ error: 'اتعمل حسابات كتير من نفس الجهاز، جرّب بعد شوية' });
       if (!isD(dv)) return res.status(400).json({ error: 'حدّث الصفحة (Ctrl+F5) وجرّب تاني' });
       const salt = nodeCrypto.randomBytes(16).toString('hex');
       u = { name, salt, h: (await acHash(dv, salt)).toString('hex'), v: 2, at: Date.now() };
@@ -6846,7 +6926,7 @@ app.post('/auth/enter', async (req, res) => {
 });
 app.post('/auth/logout', async (req, res) => {
   const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-  if (/^[a-f0-9]{64}$/.test(t)) { try { await fbReq('DELETE', 'sessions/' + acTokHash(t)); } catch {} }
+  if (/^[a-f0-9]{64}$/.test(t)) { gateSess.delete(acTokHash(t)); try { await fbReq('DELETE', 'sessions/' + acTokHash(t)); } catch {} }
   res.json({ ok: true });
 });
 app.get('/user/data', async (req, res) => {
