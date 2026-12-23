@@ -1,7 +1,7 @@
 /* v13.36 — بث لحظي (SSE) + أدوار + استفتاءات + رسايل متبخرة + توثيق.
    v13.35 — دردشة مشفّرة (E2E) + بروفايل. السيرفر بيخزّن نص مشفّر بس: المفاتيح والمحتوى مش بيتفكوا هنا. */
 module.exports = function (app, D) {
-  const { fbReq, acAuth, acHash, nodeCrypto, log } = D;
+  const { fbReq, acAuth, acHash, nodeCrypto, log } = D, gateClear = D.gateClear || (() => {});
   const hexName = s => Buffer.from(String(s), 'utf8').toString('hex');
   const UK = /^u[0-9a-f]{4,100}$/, GID = /^[dg][a-z0-9]{6,40}$/, MID = /^[0-9a-z]{10,20}$/, B64 = /^[A-Za-z0-9+/=_-]*$/;
   const isD = x => /^[a-f0-9]{64}$/.test(String(x || ''));
@@ -9,7 +9,20 @@ module.exports = function (app, D) {
   const wrapOk = w => w && b64ok(w.iv, 40) && b64ok(w.ct, 400);
   const clean = (s, n) => String(s || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
   const mkId = () => Date.now().toString(36).padStart(9, '0') + nodeCrypto.randomBytes(3).toString('hex').slice(0, 4);
-  const MAXM = 50, MAXG = 30, KEEP = 1000;
+  const MAXM = 50, MAXG = 30, KEEP = 1000, ROT_AFTER = 14 * 864e5;
+  /* قفل لكل جروب: التدوير/الخروج/الإرسال/الأدوار بتتنفّذ واحدة ورا التانية (يمنع سباق تغيير نسخ المفاتيح) */
+  const locks = new Map();
+  const LK = h => async (req, res) => {
+    const gid = String(req.params.id || ''), prev = locks.get(gid) || Promise.resolve(); let rel; const mine = new Promise(r => { rel = r; }), chain = prev.then(() => mine);
+    locks.set(gid, chain); await prev.catch(() => {});
+    const t = setTimeout(rel, 20000);
+    try { return await h(req, res); } finally { clearTimeout(t); rel(); if (locks.get(gid) === chain) locks.delete(gid); }
+  };
+  /* منع إعادة استخدام الـ IV مع نفس مفتاح الجروب (نفس النسخة) */
+  const ivSeen = new Map();
+  const ivFresh = (gid, ep, iv) => { const k = gid + '|' + ep + '|' + iv; if (ivSeen.has(k)) return false; ivSeen.set(k, 1); if (ivSeen.size > 60000) for (const x of ivSeen.keys()) { ivSeen.delete(x); if (ivSeen.size < 50000) break; } return true; };
+  const ivOk = iv => b64ok(iv, 24) && Buffer.from(iv, 'base64').length === 12;
+  const isBanned = async u => !!(await fbReq('GET', 'bans/' + u).catch(() => null));
   const OWN = new Set(String(process.env.OWNER_USERS || 'hema').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));   // صاحب الموقع: حساب مميز + موثّق
   const VER = new Set((String(process.env.FORUM_ADMINS || '') + ',' + [...OWN].join(',')).split(',').map(x => x.trim().toLowerCase()).filter(Boolean));   // حسابات موثّقة (المالك + الأدمن)
   if (typeof app.use === 'function') app.use((req, res, next) => {   // رؤوس أمان على كل ردود الحسابات والدردشة (HTTPS إجباري، منع التخمين، منع الكاش)
@@ -47,7 +60,7 @@ module.exports = function (app, D) {
     if (!p || !p.name) { const r = await fbReq('GET', 'users/' + u); if (!r) return null; p = Object.assign({}, p || {}, { name: r.name }); await fbReq('PATCH', 'profiles/' + u, { name: r.name }); }
     return p;
   }
-  const pub = (u, p) => { const o = { u, name: p.name, dn: p.dn || '', bio: p.bio || '', pub: p.pub || '', av: p.av || 0, ver: VER.has(String(p.name || '').toLowerCase()), pm: OWN.has(String(p.name || '').toLowerCase()), hs: !!p.hs }; if (!p.hs) { const st = subs.get(u); o.on = !!(st && st.size); o.ls = p.ls || 0; } return o; };
+  const pub = (u, p) => { const o = { u, name: p.name, dn: p.dn || '', bio: p.bio || '', pub: p.pub || '', av: p.av || 0, ver: VER.has(String(p.name || '').toLowerCase()), pm: OWN.has(String(p.name || '').toLowerCase()), hs: !!p.hs, nd: !!p.nd }; if (!p.hs) { const st = subs.get(u); o.on = !!(st && st.size); o.ls = p.ls || 0; } return o; };
   async function member(req, res, u) {
     const gid = req.params.id;
     if (!GID.test(gid)) { res.status(400).json({ error: 'محادثة غلط' }); return null; }
@@ -72,6 +85,7 @@ module.exports = function (app, D) {
     const B = req.body || {}, o = {};
     if (B.dn !== undefined) o.dn = clean(B.dn, 30);
     if (B.bio !== undefined) o.bio = clean(B.bio, 160);
+    if (B.nd !== undefined) o.nd = B.nd ? 1 : null;   // مخفي من قايمة «ناس ممكن تكلمهم»
     if (B.hs !== undefined) o.hs = B.hs ? 1 : null;   // إخفاء آخر ظهور ومتصل الآن
     try { await profile(u); if (Object.keys(o).length) await fbReq('PATCH', 'profiles/' + u, o); res.json({ ok: true }); } catch (e) { fail(res, e); }
   });
@@ -89,7 +103,7 @@ module.exports = function (app, D) {
   });
   app.get('/avatar/:u', async (req, res) => {
     if (!UK.test(req.params.u)) return res.sendStatus(400);
-    try { const a = await fbReq('GET', 'avatars/' + req.params.u); if (!a || !a.d) return res.sendStatus(404); res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' }); res.send(Buffer.from(a.d, 'base64')); }
+    try { const a = await fbReq('GET', 'avatars/' + req.params.u); if (!a || !a.d) return res.sendStatus(404); res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' }); res.send(Buffer.from(a.d, 'base64')); }
     catch (e) { res.sendStatus(503); }
   });
   app.post('/auth/password', async (req, res) => {
@@ -102,7 +116,7 @@ module.exports = function (app, D) {
       const h = await acHash(B.old, r.salt), o = Buffer.from(r.h || '', 'hex');
       if (h.length !== o.length || !nodeCrypto.timingSafeEqual(h, o)) return res.status(401).json({ error: 'الباسورد القديم غلط' });
       const salt = nodeCrypto.randomBytes(16).toString('hex'), upd = { ['users/' + u + '/salt']: salt, ['users/' + u + '/h']: (await acHash(B.nw, salt)).toString('hex') };
-      if (b64ok(B.wrapped, 2000) && b64ok(B.iv, 40)) { upd['ekeys/' + u + '/wrapped'] = B.wrapped; upd['ekeys/' + u + '/iv'] = B.iv; }
+      if (b64ok(B.wrapped, 2000) && b64ok(B.iv, 40)) { upd['ekeys/' + u + '/wrapped'] = B.wrapped; upd['ekeys/' + u + '/iv'] = B.iv; if (+B.k === 2) { upd['ekeys/' + u + '/k'] = 2; upd['ekeys/' + u + '/kdf'] = 600000; } }
       await multi(upd); res.json({ ok: true });
     } catch (e) { fail(res, e); }
   });
@@ -117,10 +131,11 @@ module.exports = function (app, D) {
     const u = await acAuth(req, res); if (!u) return;
     const B = req.body || {};
     if (!b64ok(B.pub, 200) || !b64ok(B.wrapped, 2000) || !b64ok(B.iv, 40)) return res.status(400).json({ error: 'مفاتيح غلط' });
+    const kv = +B.k === 2 ? { k: 2, kdf: 600000 } : {};
     try {
       if (await fbReq('GET', 'ekeys/' + u)) return res.status(409).json({ error: 'عندك مفاتيح بالفعل' });
       await profile(u);
-      await multi({ ['ekeys/' + u]: { pub: B.pub, wrapped: B.wrapped, iv: B.iv, t: Date.now() }, ['profiles/' + u + '/pub']: B.pub });
+      await multi({ ['ekeys/' + u]: Object.assign({ pub: B.pub, wrapped: B.wrapped, iv: B.iv, t: Date.now() }, kv), ['profiles/' + u + '/pub']: B.pub });
       res.json({ ok: true });
     } catch (e) { fail(res, e); }
   });
@@ -168,8 +183,8 @@ module.exports = function (app, D) {
       else { if (!/^g[0-9a-f]{20}$/.test(gid)) return res.status(400).json({ error: 'رقم الجروب غلط' }); if (await fbReq('GET', 'groups/' + gid)) return res.status(409).json({ error: 'الرقم مستخدم، جرّب تاني' }); }
       if (!ulimit(me, 'mk', 12, 3600000)) return res.status(429).json({ error: 'كتير قوي، استنى شوية' });
       const mine = Object.keys((await fbReq('GET', 'ugroups/' + me)) || {}); if (mine.length >= MAXG) return res.status(400).json({ error: 'وصلت للحد الأقصى من المحادثات (' + MAXG + ')' });
-      for (const m of others) { const p = await profile(m); if (!p || !p.pub) return res.status(400).json({ error: 'في عضو لسه ما فعّلش الدردشة المشفّرة' }); }
-      const now = Date.now(), o = { ['groups/' + gid]: { type, owner: type === 'g' ? me : '', ep: 1, meta: { iv: B.meta.iv, ct: B.meta.ct }, members: Object.fromEntries(all.map(m => [m, { r: m === me && type === 'g' ? 'o' : 'm', j: now }])), at: now, rot: false } };
+      for (const m of others) { const p = await profile(m); if (!p || !p.pub) return res.status(400).json({ error: 'في عضو لسه ما فعّلش الدردشة المشفّرة' }); if (await isBanned(m)) return res.status(400).json({ error: 'في عضو حسابه موقوف' }); }
+      const now = Date.now(), o = { ['groups/' + gid]: { type, owner: type === 'g' ? me : '', ep: 1, meta: { iv: B.meta.iv, ct: B.meta.ct }, members: Object.fromEntries(all.map(m => [m, { r: m === me && type === 'g' ? 'o' : 'm', j: now }])), at: now, rt: now, rot: false } };
       for (const m of all) { o['gkeys/' + gid + '/' + m + '/1'] = { from: me, iv: B.wraps[m].iv, ct: B.wraps[m].ct }; o['ugroups/' + m + '/' + gid] = 1; }
       await multi(o); emit(all, { t: 'gr', g: gid }); res.json({ id: gid });
     } catch (e) { fail(res, e); }
@@ -186,7 +201,7 @@ module.exports = function (app, D) {
       res.json({ id: req.params.id, type: g.type, owner: g.owner || '', ep: g.ep, meta: g.meta, rot: !!g.rot, rd: g.rd || {}, at: g.at || 0, members: ids.filter(m => ps[m]).map(m => Object.assign(pub(m, ps[m]), { role: g.members[m].r, j: g.members[m].j })), keys });
     } catch (e) { fail(res, e); }
   });
-  app.post('/chat/groups/:id/rotate', async (req, res) => {
+  app.post('/chat/groups/:id/rotate', LK(async (req, res) => {
     if (!acLimit(req, res, 30, 'k7')) return;
     const me = await acAuth(req, res); if (!me) return;
     try {
@@ -202,15 +217,15 @@ module.exports = function (app, D) {
       if (fin.size > MAXM) return res.status(400).json({ error: 'الجروب لحد ' + MAXM + ' عضو' });
       if (!B.meta || !b64ok(B.meta.iv, 40) || !b64ok(B.meta.ct, 600)) return res.status(400).json({ error: 'اسم الجروب غلط' });
       for (const m of fin) if (!wrapOk(B.wraps && B.wraps[m])) return res.status(400).json({ error: 'مفاتيح ناقصة' });
-      for (const m of add) { if (g.members[m]) continue; const p = await profile(m); if (!p || !p.pub) return res.status(400).json({ error: 'في عضو لسه ما فعّلش الدردشة المشفّرة' }); const c = Object.keys((await fbReq('GET', 'ugroups/' + m)) || {}).length; if (c >= MAXG) return res.status(400).json({ error: 'العضو ده في محادثات كتير' }); }
-      const ep = g.ep + 1, now = Date.now(), o = { ['groups/' + req.params.id + '/ep']: ep, ['groups/' + req.params.id + '/meta']: { iv: B.meta.iv, ct: B.meta.ct }, ['groups/' + req.params.id + '/rot']: false };
+      for (const m of add) { if (g.members[m]) continue; const p = await profile(m); if (!p || !p.pub) return res.status(400).json({ error: 'في عضو لسه ما فعّلش الدردشة المشفّرة' }); if (await isBanned(m)) return res.status(400).json({ error: 'في عضو حسابه موقوف' }); const c = Object.keys((await fbReq('GET', 'ugroups/' + m)) || {}).length; if (c >= MAXG) return res.status(400).json({ error: 'العضو ده في محادثات كتير' }); }
+      const ep = g.ep + 1, now = Date.now(), o = { ['groups/' + req.params.id + '/ep']: ep, ['groups/' + req.params.id + '/meta']: { iv: B.meta.iv, ct: B.meta.ct }, ['groups/' + req.params.id + '/rot']: false, ['groups/' + req.params.id + '/rt']: now };
       for (const m of rem) { o['groups/' + req.params.id + '/members/' + m] = null; o['ugroups/' + m + '/' + req.params.id] = null; o['gkeys/' + req.params.id + '/' + m] = null; }
       for (const m of add) if (!g.members[m]) { o['groups/' + req.params.id + '/members/' + m] = { r: 'm', j: now }; o['ugroups/' + m + '/' + req.params.id] = 1; }
       for (const m of fin) o['gkeys/' + req.params.id + '/' + m + '/' + ep] = { from: me, iv: B.wraps[m].iv, ct: B.wraps[m].ct };
       await multi(o); emit([...Object.keys(g.members), ...add], { t: 'gr', g: req.params.id }); res.json({ ok: true, ep });
     } catch (e) { fail(res, e); }
-  });
-  app.post('/chat/groups/:id/leave', async (req, res) => {
+  }));
+  app.post('/chat/groups/:id/leave', LK(async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
     try {
       const g = await member(req, res, me); if (!g) return;
@@ -221,8 +236,8 @@ module.exports = function (app, D) {
       if (g.owner === me) { rest.sort((a, b) => (a[1].j || 0) - (b[1].j || 0)); o['groups/' + id + '/owner'] = rest[0][0]; o['groups/' + id + '/members/' + rest[0][0] + '/r'] = 'o'; }
       await multi(o); emit(Object.keys(g.members), { t: 'gr', g: id }); res.json({ ok: true });
     } catch (e) { fail(res, e); }
-  });
-  app.delete('/chat/groups/:id', async (req, res) => {
+  }));
+  app.delete('/chat/groups/:id', LK(async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
     try {
       const g = await member(req, res, me); if (!g) return;
@@ -230,7 +245,7 @@ module.exports = function (app, D) {
       if (g.owner !== me) return res.status(403).json({ error: 'صاحب الجروب بس هو اللي يمسحه' });
       await wipe(req.params.id, g); res.json({ ok: true });
     } catch (e) { fail(res, e); }
-  });
+  }));
 
   /* ---- الرسايل (مشفّرة) ---- */
   app.get('/chat/groups/:id/msgs', async (req, res) => {
@@ -242,23 +257,24 @@ module.exports = function (app, D) {
       if (MID.test(after)) q = 'orderBy=%22%24key%22&startAt=%22' + after + '%22&limitToFirst=101';
       else if (MID.test(before)) q = 'orderBy=%22%24key%22&endAt=%22' + before + '%22&limitToLast=61';
       const d = (await fbReq('GET', 'gmsgs/' + req.params.id + '?' + q)) || {};
-      const nowT = Date.now(), dead = {}; let list = Object.keys(d).sort().filter(k => k !== after && k !== before).map(k => Object.assign({ id: k }, d[k]));
+      const nowT = Date.now(), dead = {}; const jt = (g.members[me] && g.members[me].j) || 0; let list = Object.keys(d).sort().filter(k => k !== after && k !== before).map(k => Object.assign({ id: k }, d[k])).filter(m => !(m.t < jt));   // العضو الجديد ميشوفش حتى بيانات الرسايل القديمة
       list = list.filter(m => { if (m.x && m.x < nowT) { dead['gmsgs/' + req.params.id + '/' + m.id] = null; if (m.mid) dead['gmedia/' + req.params.id + '/' + m.mid] = null; return false; } return true; });
       if (Object.keys(dead).length) multi(dead).catch(() => {});
       res.set('Cache-Control', 'no-store'); res.json({ ep: g.ep, msgs: list });
     } catch (e) { fail(res, e); }
   });
-  app.post('/chat/groups/:id/msgs', async (req, res) => {
+  app.post('/chat/groups/:id/msgs', LK(async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
     if (!ulimit(me, 'msg', 45, 60000)) return res.status(429).json({ error: 'بتبعت بسرعة، استنى ثواني' });
     const B = req.body || {};
-    if (!['m', 'e', 'd', 'v', 'x', 'p'].includes(B.m) || !b64ok(B.iv, 40) || !b64ok(B.ct, 14000)) return res.status(400).json({ error: 'رسالة غلط' });
+    if (!['m', 'e', 'd', 'v', 'x', 'p'].includes(B.m) || !ivOk(B.iv) || !b64ok(B.ct, 14000) || B.ct.length < 24) return res.status(400).json({ error: 'رسالة غلط' });
     try {
       const g = await member(req, res, me); if (!g) return;
       if (+B.ep !== g.ep) return res.status(409).json({ error: 'مفاتيح الجروب اتغيّرت، جرّب تاني', ep: g.ep });
       const gid = req.params.id, id = mkId(), t = Date.now(), msg = { u: me, ep: g.ep, iv: B.iv, ct: B.ct, m: B.m, t };
+      if (+B.v === 2) msg.v = 2;
       if (B.m === 'p' && g.type === 'g' && g.members[me].r === 'm') return res.status(403).json({ error: 'التثبيت للمشرفين وصاحب الجروب بس' });
-      if (B.m === 'm' && +B.x > t + 1000 && +B.x < t + 32 * 864e5) msg.x = Math.floor(+B.x);
+      if (B.x !== undefined && B.x !== null && B.m === 'm') { const x = +B.x; if (Number.isFinite(x) && x > t + 1000 && x < t + 32 * 864e5) msg.x = Math.floor(x); else if (msg.v === 2) return res.status(400).json({ error: 'مدة التبخّر غلط' }); }
       const o = {};
       if (B.mid) { if (!MID.test(B.mid)) return res.status(400).json({ error: 'ملف غلط' }); const mm = await fbReq('GET', 'gmedia/' + gid + '/' + B.mid + '/u'); if (mm !== me) return res.status(400).json({ error: 'الملف مش بتاعك' }); msg.mid = B.mid; }
       if (B.m === 'd') {
@@ -267,14 +283,16 @@ module.exports = function (app, D) {
         if (tg && tg.u === me) { o['gmsgs/' + gid + '/' + B.del] = null; if (tg.mid) o['gmedia/' + gid + '/' + tg.mid] = null; }
         msg.del = B.del;
       }
+      if (!ivFresh(gid, g.ep, B.iv)) return res.status(409).json({ error: 'رسالة مكررة (IV اتستخدم قبل كده)', replay: true });
       o['gmsgs/' + gid + '/' + id] = msg;
       if (B.m === 'm') o['groups/' + gid + '/last'] = { t, u: me, id };
+      if (!g.rot && t - (g.rt || g.at || t) > ROT_AFTER) o['groups/' + gid + '/rot'] = true;   // تدوير دوري للمفتاح
       await multi(o);
       emit(Object.keys(g.members), { t: 'm', g: gid, id, k: B.m, u: me });
       if (Math.random() < 0.03) prune(gid).catch(() => {});
       res.json({ id, t });
     } catch (e) { fail(res, e); }
-  });
+  }));
   app.post('/chat/groups/:id/typing', async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
     if (!ulimit(me, 'ty', 20, 30000)) return res.json({ ok: true });
@@ -286,7 +304,7 @@ module.exports = function (app, D) {
     if (!ulimit(me, 'rd', 40, 60000)) return res.json({ ok: true });
     try { const g = await member(req, res, me); if (!g) return; if ((g.rd && g.rd[me] || '') >= id) return res.json({ ok: true }); await fbReq('PUT', 'groups/' + req.params.id + '/rd/' + me, id); emit(Object.keys(g.members).filter(x => x !== me), { t: 'rd', g: req.params.id, u: me, id }); res.json({ ok: true }); } catch (e) { fail(res, e); }
   });
-  app.post('/chat/groups/:id/role', async (req, res) => {
+  app.post('/chat/groups/:id/role', LK(async (req, res) => {
     if (!acLimit(req, res, 30, 'k8')) return;
     const me = await acAuth(req, res); if (!me) return;
     try {
@@ -296,7 +314,7 @@ module.exports = function (app, D) {
       if (!g.members[u] || u === me) return res.status(400).json({ error: 'عضو غلط' });
       await fbReq('PUT', 'groups/' + req.params.id + '/members/' + u + '/r', r); emit(Object.keys(g.members), { t: 'gr', g: req.params.id }); res.json({ ok: true });
     } catch (e) { fail(res, e); }
-  });
+  }));
   async function prune(gid) {
     const ks = Object.keys((await fbReq('GET', 'gmsgs/' + gid + '?shallow=true')) || {}).sort();
     if (ks.length <= KEEP) return;
@@ -324,6 +342,90 @@ module.exports = function (app, D) {
       const m = await fbReq('GET', 'gmedia/' + req.params.id + '/' + req.params.mid);
       if (!m || !m.d) return res.status(404).json({ error: 'الملف اتمسح' });
       res.set('Cache-Control', 'private, max-age=3600'); res.json({ d: m.d });
+    } catch (e) { fail(res, e); }
+  });
+
+  /* ---- اكتشاف ناس تكلمهم (بدون ما تدوّر باليوزر) ---- */
+  let pcache = { t: 0, v: null };
+  async function allProfiles() { if (pcache.v && Date.now() - pcache.t < 20000) return pcache.v; const v = (await fbReq('GET', 'profiles')) || {}, b = (await fbReq('GET', 'bans')) || {}; pcache = { t: Date.now(), v: { p: v, b } }; return pcache.v; }
+  app.get('/chat/people', async (req, res) => {
+    if (!acLimit(req, res, 40, 'k9')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const { p, b } = await allProfiles(), q = String(req.query.q || '').trim().toLowerCase().slice(0, 24), out = [];
+      for (const [u, x] of Object.entries(p)) {
+        if (u === me || !x || !x.name || !x.pub || x.nd || b[u] || !UK.test(u)) continue;
+        if (q && !(String(x.name).toLowerCase().includes(q) || String(x.dn || '').toLowerCase().includes(q))) continue;
+        const o = pub(u, x); o.on = !x.hs && subs.has(u); out.push(o);
+      }
+      out.sort((a, b2) => (b2.on ? 1 : 0) - (a.on ? 1 : 0) || (b2.ver ? 1 : 0) - (a.ver ? 1 : 0) || ((b2.ls || 0) - (a.ls || 0)) || String(a.name).localeCompare(String(b2.name)));
+      res.set('Cache-Control', 'no-store'); res.json({ people: out.slice(0, 60), total: out.length });
+    } catch (e) { fail(res, e); }
+  });
+
+  /* ---- لوحة الأدمن: المستخدمين / حظر / مسح (لصاحب الموقع بس) ---- */
+  const owner = (req, res) => { if (!req.isOwner) { res.status(403).json({ error: 'للأدمن بس' }); return false; } return true; };
+  const isOwnerUser = async u => { const r = await fbReq('GET', 'users/' + u).catch(() => null); return !!(r && OWN.has(String(r.name || '').toLowerCase())); };
+  app.get('/admin/users', async (req, res) => {
+    if (!owner(req, res)) return;
+    try {
+      const [us, ps, bs, ug] = await Promise.all([fbReq('GET', 'users'), fbReq('GET', 'profiles'), fbReq('GET', 'bans'), fbReq('GET', 'ugroups')]);
+      const q = String(req.query.q || '').trim().toLowerCase().slice(0, 24), out = [];
+      for (const [u, r] of Object.entries(us || {})) {
+        if (!r || !r.name) continue; const p = (ps || {})[u] || {};
+        if (q && !(String(r.name).toLowerCase().includes(q) || String(p.dn || '').toLowerCase().includes(q))) continue;
+        out.push({ u, name: r.name, dn: p.dn || '', at: r.at || 0, ls: p.ls || 0, on: subs.has(u), e2e: !!p.pub, av: p.av || 0, groups: Object.keys((ug || {})[u] || {}).length, banned: (bs || {})[u] ? { t: bs[u].t, why: bs[u].why || '' } : null, owner: OWN.has(String(r.name).toLowerCase()), ver: VER.has(String(r.name).toLowerCase()) });
+      }
+      out.sort((a, b) => (b.on ? 1 : 0) - (a.on ? 1 : 0) || (b.ls || b.at) - (a.ls || a.at));
+      res.set('Cache-Control', 'no-store'); res.json({ users: out.slice(0, 500), total: out.length });
+    } catch (e) { fail(res, e); }
+  });
+  async function killSessions(u) {
+    const ss = (await fbReq('GET', 'sessions')) || {}, o = {}; for (const [h, v] of Object.entries(ss)) if (v && v.u === u) o['sessions/' + h] = null;
+    if (Object.keys(o).length) await multi(o);
+    gateClear(); const set = subs.get(u); if (set) { for (const r of set) { try { r.end(); } catch {} } subs.delete(u); }
+  }
+  app.post('/admin/users/:u/ban', async (req, res) => {
+    if (!owner(req, res)) return; const u = req.params.u; if (!UK.test(u)) return res.status(400).json({ error: 'مستخدم غلط' });
+    if (!ulimit(req.user || 'k', 'adm', 60, 60000)) return res.status(429).json({ error: 'استنى شوية' });
+    try {
+      if (req.user === u || await isOwnerUser(u)) return res.status(400).json({ error: 'مينفعش تحظر حساب الأدمن' });
+      if (!(await fbReq('GET', 'users/' + u))) return res.status(404).json({ error: 'المستخدم مش موجود' });
+      const why = clean(req.body && req.body.why, 80);
+      await fbReq('PUT', 'bans/' + u, { t: Date.now(), why, by: req.user || 'admin' }); pcache.t = 0; await killSessions(u); log.info && log.info('admin: banned ' + u); res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/admin/users/:u/unban', async (req, res) => {
+    if (!owner(req, res)) return; const u = req.params.u; if (!UK.test(u)) return res.status(400).json({ error: 'مستخدم غلط' });
+    try { await fbReq('DELETE', 'bans/' + u); pcache.t = 0; gateClear(); res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
+  async function purgeUser(u) {
+    const ids = Object.keys((await fbReq('GET', 'ugroups/' + u)) || {});
+    for (const gid of ids) {
+      await (async () => {
+        const prev = locks.get(gid) || Promise.resolve(); let rel; const mine = new Promise(r => { rel = r; }), chain = prev.then(() => mine); locks.set(gid, chain); await prev.catch(() => {});
+        try {
+          const g = await fbReq('GET', 'groups/' + gid); if (!g || !g.members) return;
+          if (g.type === 'dm') return wipe(gid, g);
+          const rest = Object.entries(g.members).filter(([k]) => k !== u);
+          if (!rest.length) return wipe(gid, g);
+          const o = { ['groups/' + gid + '/members/' + u]: null, ['gkeys/' + gid + '/' + u]: null, ['groups/' + gid + '/rot']: true };
+          if (g.owner === u) { rest.sort((a, b) => (a[1].j || 0) - (b[1].j || 0)); o['groups/' + gid + '/owner'] = rest[0][0]; o['groups/' + gid + '/members/' + rest[0][0] + '/r'] = 'o'; }
+          await multi(o); emit(rest.map(x => x[0]), { t: 'gr', g: gid });
+        } finally { rel(); if (locks.get(gid) === chain) locks.delete(gid); }
+      })();
+    }
+    await killSessions(u);
+    await multi({ ['users/' + u]: null, ['profiles/' + u]: null, ['avatars/' + u]: null, ['ekeys/' + u]: null, ['userdata/' + u]: null, ['ugroups/' + u]: null, ['bans/' + u]: null });
+    pcache.t = 0; gateClear();
+  }
+  app.delete('/admin/users/:u', async (req, res) => {
+    if (!owner(req, res)) return; const u = req.params.u; if (!UK.test(u)) return res.status(400).json({ error: 'مستخدم غلط' });
+    if (!ulimit(req.user || 'k', 'adm', 60, 60000)) return res.status(429).json({ error: 'استنى شوية' });
+    try {
+      if (req.user === u || await isOwnerUser(u)) return res.status(400).json({ error: 'مينفعش تمسح حساب الأدمن' });
+      if (!(await fbReq('GET', 'users/' + u))) return res.status(404).json({ error: 'المستخدم مش موجود' });
+      await purgeUser(u); log.info && log.info('admin: deleted ' + u); res.json({ ok: true });
     } catch (e) { fail(res, e); }
   });
 };

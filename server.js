@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.37.0-SEC';
+const SERVER_VERSION = '13.38.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -133,6 +133,7 @@ const GATE_PUBLIC = new Set(['/', '/health', '/auth/enter', '/auth/logout', '/ad
 const GATE_PUBLIC_RE = /^\/ai\/(img|vid)\/[a-f0-9]{24}\.\w{2,4}$|^\/ai\/share\/[a-z0-9]{8}$/;
 const GATE_OWNERS = new Set(String(process.env.OWNER_USERS || 'hema').split(',').map(x => x.trim().toLowerCase()).filter(Boolean).map(x => 'u' + Buffer.from(x, 'utf8').toString('hex')));
 const gateSess = new Map(), gateBad = new Map();
+const gateClear = () => { gateSess.clear(); gateBad.clear(); };
 const gateSafeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && require('crypto').timingSafeEqual(x, y); };
 async function gateUser(tok, ip) {
   const h = require('crypto').createHash('sha256').update(String(tok)).digest('hex'), now = Date.now(), c = gateSess.get(h);
@@ -141,10 +142,12 @@ async function gateUser(tok, ip) {
   if (ip && !gateTake('miss:' + ip, 5, 30)) { const e = new Error('rate'); e.rate = true; throw e; }
   const sd = await fbReq('GET', 'sessions/' + h);
   if (!sd || !sd.u || now - (sd.at || 0) > 90 * 864e5) { gateBad.set(h, now + 60000); if (sd && sd.u) fbReq('DELETE', 'sessions/' + h).catch(() => {}); if (gateBad.size > 20000) gateBad.clear(); return null; }
+  if (await fbReq('GET', 'bans/' + sd.u)) { gateBad.set(h, now + 60000); return null; }   // حساب موقوف
   gateSess.set(h, { u: sd.u, exp: now + 300000 }); if (gateSess.size > 8000) gateSess.clear();
   return sd.u;
 }
 app.use(async (req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   if (req.method === 'OPTIONS') return next();
   req.originalUrl = req.originalUrl.replace(/([?&])tk=[a-f0-9]+/, '$1tk=_');   // التوكن ميظهرش في اللوجات
   const ip = gateIp(req);
@@ -6901,6 +6904,7 @@ app.post('/auth/enter', async (req, res) => {
   if (!isD(dv) && (pw.length < 4 || pw.length > 100)) return res.status(400).json({ error: 'الباسورد 4 حروف على الأقل' });
   const key = 'u' + acHex(name.toLowerCase());
   try {
+    if (await fbReq('GET', 'bans/' + key)) return res.status(403).json({ error: 'الحساب ده موقوف' });
     let u = await fbReq('GET', 'users/' + key), created = false; const mode = String(B.mode || '');
     if (!u && mode === 'login') return res.status(404).json({ error: 'الحساب ده مش موجود. اضغط رجوع واختار «مستخدم جديد»' });
     if (u && mode === 'new') return res.status(409).json({ error: 'الاسم ده مستخدم قبل كده، اختار اسم تاني' });
@@ -6946,7 +6950,7 @@ app.put('/user/data', async (req, res) => {
   catch (e) { res.status(503).json({ error: 'تعذّر الحفظ' }); }
 });
 
-try { require('./chat')(app, { fbReq, acAuth, acLimit, acHash, acTokHash, nodeCrypto, log }); } catch (e) { log.warn('chat module: ' + e.message); }
+try { require('./chat')(app, { fbReq, acAuth, acLimit, acHash, acTokHash, nodeCrypto, log, gateClear }); } catch (e) { log.warn('chat module: ' + e.message); }
 
 /**
  * GET /
