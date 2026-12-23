@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.38.0-SEC';
+const SERVER_VERSION = '13.39.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -1284,11 +1284,12 @@ function filterUnwanted(items) {
  * عشان السكرول اللانهائي (infinite scroll) يقدر يكمّل يجيب صفحات جديدة
  * من غير ما يعيد طلب yt-dlp لنفس البيانات القديمة تاني.
  */
-async function getPaginatedPool(cache, cacheKeyBase, fetchPoolFn, page, limit, maxPool = 150, ttl = CACHE_TTL.search) {
+async function getPaginatedPool(cache, cacheKeyBase, fetchPoolFn, page, limit, maxPool = 150, ttl = CACHE_TTL.search, opt = {}) {
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const pageSize = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 30);
+  const pageSize = Math.min(Math.max(parseInt(limit, 10) || 20, 1), opt.maxPage || 30);
   const needed = pageNum * pageSize;
-  const poolSize = Math.min(Math.max(needed, pageSize * 2), maxPool);
+  let poolSize = Math.min(Math.max(needed, pageSize * 2), maxPool);
+  if (opt.tiers) poolSize = Math.min(opt.tiers.find(t => t >= needed) || maxPool, maxPool);   // أحجام ثابتة عشان الكاش يتشارك
   const cacheKey = `${cacheKeyBase}_${poolSize}`;
   const entry = cache.getEntry(cacheKey);
   let pool = entry?.value;
@@ -1304,7 +1305,7 @@ async function getPaginatedPool(cache, cacheKeyBase, fetchPoolFn, page, limit, m
   }
   pool = pool || [];
   const start = (pageNum - 1) * pageSize;
-  return { page: pageNum, limit: pageSize, results: pool.slice(start, start + pageSize), hasMore: pool.length > start + pageSize };
+  return { page: pageNum, limit: pageSize, results: pool.slice(start, start + pageSize), hasMore: pool.length > start + pageSize || (pool.length >= poolSize && poolSize < maxPool) };
 }
 
 /**
@@ -2345,12 +2346,13 @@ function dedupeById(items) {
   return (items || []).filter(v => v?.id && !seen.has(v.id) && seen.add(v.id));
 }
 
-async function fetchAccountList(kind, limit = 40) {
+async function fetchAccountList(kind, limit = 40, opt = {}) {
   const src = ACCOUNT_SOURCES[kind];
   if (!src) throw new Error(`unknown account source: ${kind}`);
+  const cap = opt.cap || 150;
   const stdout = await runYtDlp([
-    '--flat-playlist', '--dump-json', '--playlist-end', String(Math.min(Math.max(limit, 1), 150)), src
-  ], { useCookies: true, allowCookieFallback: false, timeout: 70000 });
+    '--flat-playlist', '--dump-json', '--playlist-end', String(Math.min(Math.max(limit, 1), cap)), src
+  ], { useCookies: true, allowCookieFallback: false, timeout: opt.timeout || 70000 });
   return dedupeById(parseFlatItems(stdout));
 }
 
@@ -3176,7 +3178,7 @@ app.post('/api/me/like', async (req, res) => {
   if (!ownerOnly(req, res)) return;
   const v = String((req.body && req.body.v) || ''), act = String((req.body && req.body.action) || 'like');
   if (!isValidVideoId(v) || !['like', 'remove', 'dislike'].includes(act)) return res.status(400).json({ error: 'طلب غلط' });
-  try { await innertubeCall('like/' + (act === 'remove' ? 'removelike' : act), { target: { videoId: v } }, 9000, true); res.json({ ok: true, action: act }); }
+  try { await innertubeCall('like/' + (act === 'remove' ? 'removelike' : act), { target: { videoId: v } }, 9000, true); meInvalidate('liked'); res.json({ ok: true, action: act }); }
   catch (e) { log.warn('me/like: ' + String(e.message || e)); res.status(502).json({ error: 'يوتيوب رفض العملية (غالباً الكوكيز أو حجب الـ IP)' }); }
 });
 app.post('/api/me/comment', async (req, res) => {
@@ -7499,10 +7501,25 @@ function requireCookies(req, res, next) {
 
 const ME_TTL = { recommended: 90 * 1000, subscriptions: 60 * 1000, history: 45 * 1000, liked: 90 * 1000, watchlater: 60 * 1000 };
 
+const ME_FULL_CAP = 5000;
+function meInvalidate(kind) { for (const k of [...feedCache.map.keys()]) if (k.startsWith(`me_${kind}_`) || k === `me_full_${kind}`) feedCache.delete(k); }
+/* كل الفيديوهات (من غير حد 30/150): بتتجاب مرة وبتتكاشّى 5 دقايق، وطلب واحد بس بيشتغل في نفس الوقت */
+async function meFull(kind) {
+  const key = `me_full_${kind}`, hit = feedCache.get(key); if (hit) return hit;
+  return dedupe(`fill:${key}`, async () => {
+    const again = feedCache.get(key); if (again) return again;
+    const all = await fetchAccountList(kind, ME_FULL_CAP, { cap: ME_FULL_CAP, timeout: 280000 });
+    feedCache.set(key, all, 5 * 60 * 1000); return all;
+  });
+}
 Object.keys(ACCOUNT_SOURCES).forEach(kind => {
   app.get(`/api/me/${kind}`, requireCookies, async (req, res) => {
     try {
-      const out = await getPaginatedPool(feedCache, `me_${kind}`, (n) => fetchAccountList(kind, n), req.query.page, req.query.limit, 150, ME_TTL[kind]);
+      if (String(req.query.refresh || '') === '1') meInvalidate(kind);   // «تحديث» بيمسح كاش السيرفر فعلاً ويجيب من يوتيوب
+      if (String(req.query.all || '') === '1') { const all = await meFull(kind); return res.json({ personalized: true, source: kind, count: all.length, results: all, hasMore: false, total: all.length, complete: true, fetchedAt: Date.now() }); }
+      const fullHit = feedCache.get(`me_full_${kind}`);
+      if (fullHit) { const pg = Math.max(1, parseInt(req.query.page, 10) || 1), ps = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100), st = (pg - 1) * ps; return res.json({ personalized: true, source: kind, page: pg, limit: ps, results: fullHit.slice(st, st + ps), count: Math.min(ps, Math.max(0, fullHit.length - st)), hasMore: fullHit.length > st + ps, total: fullHit.length }); }
+      const out = await getPaginatedPool(feedCache, `me_${kind}`, (n) => fetchAccountList(kind, n, { cap: 3000, timeout: 120000 }), req.query.page, req.query.limit, 3000, ME_TTL[kind], { maxPage: 100, tiers: [100, 300, 1000, 3000] });
       res.json({ personalized: true, source: kind, count: out.results.length, ...out });
     } catch (e) {
       log.warn(`/api/me/${kind} failed: ${String(e.message || e).split('\n')[0]}`);
@@ -7562,7 +7579,7 @@ app.get('/api/me/summary', requireCookies, async (req, res) => {
     const [history, subscriptions, liked, playlists, channels] = await Promise.allSettled([
       fetchAccountList('history', 8),
       fetchAccountList('subscriptions', 8),
-      fetchAccountList('liked', 8),
+      fetchAccountList('liked', 24),
       fetchAccountPlaylists(20),
       fetchAccountChannels(30)
     ]);
