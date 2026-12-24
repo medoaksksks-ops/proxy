@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.39.0-SEC';
+const SERVER_VERSION = '13.40.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3043,6 +3043,7 @@ app.get('/related', async (req, res) => {
 // ==========================================================================
 const itCmCache = new MemoryTTLCache(600);
 const itCmTok = new MemoryTTLCache(400);      // videoId → { token } (توكن أول صفحة تعليقات)
+const itNoSec = new MemoryTTLCache(400);      // videoId → صفحة الفيديو اتحمّلت ومفيهاش قسم تعليقات خالص (غالباً مقفولة)
 const itReplyTok = new MemoryTTLCache(4000);  // videoId:commentId → token ردود التعليق
 
 function itCmTokenFromNext(data) {
@@ -3158,8 +3159,9 @@ async function itCommentsPage(videoId, token) {
 }
 async function itCommentsFirstToken(videoId) {
   const hit = itCmTok.get(videoId); if (hit) return hit;
-  const r = itCmTokenFromNext(await innertubeCall('next', { videoId }, 5000));
+  const nd = await innertubeCall('next', { videoId }, 5000), r = itCmTokenFromNext(nd);
   if (r) itCmTok.set(videoId, r, 15 * 60 * 1000);
+  else if (nd && nd.contents && nd.contents.twoColumnWatchNextResults) itNoSec.set(videoId, 1, 15 * 60 * 1000);
   return r;
 }
 async function itComments(videoId, sort, cursor) {
@@ -3239,9 +3241,11 @@ app.get('/comments', async (req, res) => {
     const list = cached.comments.slice(0, limit);
     return res.json({ id: videoId, count: list.length, comments: list });
   }
+  if (cached && !cached.comments.length && itNoSec.get(videoId)) return res.json({ id: videoId, count: 0, comments: [], disabled: true });
   try {
     const comments = await dedupe(`comments:${videoId}:${limit}`, () => getVideoComments(videoId, limit));
     const out = { id: videoId, count: comments.length, comments };
+    if (!comments.length && itNoSec.get(videoId)) out.disabled = true;
     infoCache.set(key, { fetchedLimit: limit, comments }, comments.length ? 30 * 60 * 1000 : 2 * 60 * 1000);
     log.success(`✅ Comments done: ${videoId} (${comments.length})`);
     res.json(out);
