@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.42.0-SEC';
+const SERVER_VERSION = '13.43.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -1005,7 +1005,7 @@ async function innertubeRelated(videoId, count) {
   const items = itItems(data).filter(i => i.id !== videoId);
   const seen = new Set(items.map(i => i.id));
   let token = itContinuation(data);
-  for (let page = 1; items.length < count && token && page < 3; page++) {
+  for (let page = 1; items.length < count && token && page < 10; page++) {
     data = await innertubeCall('next', { continuation: token });
     for (const it of itItems(data)) if (!seen.has(it.id) && it.id !== videoId) { seen.add(it.id); items.push(it); }
     token = itContinuation(data);
@@ -1036,7 +1036,7 @@ async function innertubeFastPath(args) {
       run = () => innertubeSearch(q, count, sp.get('sp') || 'EgIQAQ==');
     } else if (relUrl) {
       const id = relUrl.match(/v=([\w-]{11})/)[1];
-      count = Math.min(endN || 30, 60);
+      count = Math.min(endN || 30, 200);
       run = () => innertubeRelated(id, count);
     }
   }
@@ -3043,7 +3043,7 @@ app.get('/related', async (req, res) => {
     const { page, limit, results, hasMore } = await getPaginatedPool(
       infoCache, `related_${videoId}`,
       (poolSize) => getRelatedVideos(videoId, poolSize),
-      req.query.page, req.query.limit, 60
+      req.query.page, req.query.limit, 200, CACHE_TTL.search, { tiers: [30, 60, 120, 200], maxPage: 50 }
     );
     log.success(`✅ Related done: ${videoId} page ${page} (${results.length} نتيجة)`);
     res.json({ id: videoId, page, limit, count: results.length, hasMore, results });
