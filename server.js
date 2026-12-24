@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.40.0-SEC';
+const SERVER_VERSION = '13.41.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3369,7 +3369,7 @@ function findSubtitleList(info, lang) {
   const pools = [info.subtitles || {}, info.automatic_captions || {}];
   for (let i = 0; i < pools.length; i++) {
     const entries = Object.entries(pools[i]).filter(([, v]) => Array.isArray(v) && v.length);
-    const hit = entries.find(([k]) => k.toLowerCase() === want) || entries.find(([k]) => k.toLowerCase() === base);
+    const hit = entries.find(([k]) => k.toLowerCase() === want) || entries.find(([k]) => k.toLowerCase() === base) || entries.find(([k]) => k.toLowerCase().startsWith(base + '-'));
     if (hit) return { lang: hit[0], list: hit[1], auto: i === 1 };
   }
   return null;
