@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.41.0-SEC';
+const SERVER_VERSION = '13.42.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -847,11 +847,11 @@ function ytAuthHeaders() {
   return { Cookie: ck, Authorization: `SAPISIDHASH ${ts}_${h}`, 'X-Goog-AuthUser': '0', 'X-Origin': 'https://www.youtube.com' };
 }
 
-function innertubeCall(endpoint, body, timeout = 4500, authed = false) {
+function innertubeCall(endpoint, body, timeout = 4500, authed = false, client = null) {
   return new Promise((resolve, reject) => {
     const base = new URL(IT_BASE);
     const payload = JSON.stringify({
-      context: { client: { clientName: 'WEB', clientVersion: IT_VERSION, hl: 'en', gl: 'EG' } },
+      context: { client: client ? { ...client.ctx, hl: 'en', gl: 'EG' } : { clientName: 'WEB', clientVersion: IT_VERSION, hl: 'en', gl: 'EG' } },
       ...body
     });
     const mod = base.protocol === 'http:' ? require('http') : https;
@@ -865,10 +865,10 @@ function innertubeCall(endpoint, body, timeout = 4500, authed = false) {
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(payload),
-        'User-Agent': SUB_UA,
+        'User-Agent': client ? client.ua : SUB_UA,
         'Origin': 'https://www.youtube.com',
-        'X-Youtube-Client-Name': '1',
-        'X-Youtube-Client-Version': IT_VERSION,
+        'X-Youtube-Client-Name': client ? client.name : '1',
+        'X-Youtube-Client-Version': client ? client.ctx.clientVersion : IT_VERSION,
         'Accept-Language': 'en-US,en;q=0.9',
         'Accept-Encoding': 'gzip',
         ...(authed ? ytAuthHeaders() : {})
@@ -916,7 +916,7 @@ function itFindAll(root, key, out = [], depth = 0) {
   }
   return out;
 }
-const VIDEO_RENDERER_KEYS = ['videoRenderer', 'compactVideoRenderer', 'gridVideoRenderer', 'playlistPanelVideoRenderer'];
+const VIDEO_RENDERER_KEYS = ['videoRenderer', 'compactVideoRenderer', 'gridVideoRenderer', 'playlistPanelVideoRenderer', 'playlistVideoRenderer'];
 function itCollect(root, out = [], depth = 0) {
   if (!root || typeof root !== 'object' || depth > 45) return out;
   if (Array.isArray(root)) { for (const x of root) itCollect(x, out, depth + 1); return out; }
@@ -2346,10 +2346,33 @@ function dedupeById(items) {
   return (items || []).filter(v => v?.id && !seen.has(v.id) && seen.add(v.id));
 }
 
+/* v13.42: السجل/اللايكات/الاشتراكات/المقترح بطلب innertube مباشر بحسابك (≈0.3–0.8ث للصفحة) بدل عملية yt-dlp كاملة (5–20ث). أي فشل → yt-dlp زي الأول */
+const ACCOUNT_BROWSE = { recommended: 'FEwhat_to_watch', subscriptions: 'FEsubscriptions', history: 'FEhistory', liked: 'VLLL', watchlater: 'VLWL' };
+const accItBad = new Map();
+async function innertubeAccountList(kind, limit, budgetMs = 25000) {
+  const browseId = ACCOUNT_BROWSE[kind]; if (!browseId) return null;
+  const deadline = Date.now() + budgetMs, items = [], seen = new Set();
+  const add = d => { for (const it of itItems(d)) if (!seen.has(it.id) && !/^\[(private|deleted) video\]$/i.test(String(it.title).trim())) { seen.add(it.id); items.push(it); } };
+  let data = await innertubeCall('browse', { browseId }, 8000, true); add(data);
+  let token = itContinuation(data);
+  for (let pg = 0; items.length < limit && token && pg < 120 && Date.now() < deadline; pg++) {
+    data = await innertubeCall('browse', { continuation: token }, 8000, true);
+    add(data); token = itContinuation(data);
+  }
+  return items.slice(0, limit);
+}
 async function fetchAccountList(kind, limit = 40, opt = {}) {
   const src = ACCOUNT_SOURCES[kind];
   if (!src) throw new Error(`unknown account source: ${kind}`);
   const cap = opt.cap || 150;
+  if (IT_ENABLED && ACCOUNT_BROWSE[kind] && (accItBad.get(kind) || 0) <= Date.now()) {
+    try {
+      const t0 = Date.now();
+      const items = await innertubeAccountList(kind, Math.min(Math.max(limit, 1), cap), Math.min(opt.timeout || 70000, 150000) - 2000);
+      if (items && items.length) { log.info(`⚡ account ${kind}: ${items.length} via innertube in ${Date.now() - t0}ms`); return dedupeById(parseFlatItems(items.map(i => JSON.stringify(i)).join('\n'))); }
+      log.warn(`account ${kind}: innertube returned 0 → yt-dlp`);
+    } catch (e) { accItBad.set(kind, Date.now() + 60000); log.warn(`account ${kind} innertube fail → yt-dlp: ${String(e.message || e).split('\n')[0]}`); }
+  }
   const stdout = await runYtDlp([
     '--flat-playlist', '--dump-json', '--playlist-end', String(Math.min(Math.max(limit, 1), cap)), src
   ], { useCookies: true, allowCookieFallback: false, timeout: opt.timeout || 70000 });
@@ -3531,14 +3554,46 @@ function parseVttSegments(body) {
  * GET /captions/file?v=ID&lang=ar&ext=vtt
  * يمرّر ملف الترجمة (VTT/SRT/JSON3) من يوتيوب عبر السيرفر
  */
+/* v13.42: مسار سريع للترجمة — طلب innertube واحد (عميل ANDROID) بيرجّع روابط الترجمة، وبعدين ملف VTT مباشر (ومعاه ترجمة يوتيوب التلقائية للعربي tlang=ar لو مفيش مسار عربي).
+   من غير ما نستنى yt-dlp ولا getVideoInfo. أي فشل → المسار القديم. */
+const IT_ANDROID = { name: '3', ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip', ctx: { clientName: 'ANDROID', clientVersion: '20.10.38', androidSdkVersion: 34, osName: 'Android', osVersion: '14' } };
+const capTrackCache = new MemoryTTLCache(300);
+async function fastCaptionTracks(videoId) {
+  const hit = capTrackCache.get(videoId); if (hit) return hit;
+  return dedupe(`captracks:${videoId}`, async () => {
+    const d = await innertubeCall('player', { videoId, contentCheckOk: true, racyCheckOk: true }, 4500, false, IT_ANDROID);
+    const tr = (d && d.captions && d.captions.playerCaptionsTracklistRenderer && d.captions.playerCaptionsTracklistRenderer.captionTracks) || [];
+    tr.ok = !!(d && d.playabilityStatus && d.playabilityStatus.status === 'OK');
+    capTrackCache.set(videoId, tr, tr.length ? 20 * 60 * 1000 : 60 * 1000);
+    return tr;
+  });
+}
+async function fastSubtitle(videoId, lang) {
+  const ckey = `${videoId}:${String(lang).toLowerCase()}:vtt`;
+  const hit = subtitleCache.get(ckey); if (hit) return hit;
+  if (!IT_ENABLED) return null;
+  try {
+    const tracks = await fastCaptionTracks(videoId); if (!tracks.length) return tracks.ok ? 'NONE' : null;
+    const want = String(lang).toLowerCase(), base = want.split('-')[0], lc = t => String(t.languageCode || '').toLowerCase();
+    let t = tracks.find(x => lc(x) === want && x.kind !== 'asr') || tracks.find(x => lc(x) === base && x.kind !== 'asr') || tracks.find(x => (lc(x) === base || lc(x).startsWith(base + '-')) && x.kind !== 'asr') || tracks.find(x => lc(x) === base || lc(x).startsWith(base + '-'));
+    let url;
+    if (t && t.baseUrl) url = t.baseUrl; else { t = tracks.find(x => x.isTranslatable) || tracks[0]; if (!t || !t.baseUrl) return null; url = t.baseUrl + '&tlang=' + encodeURIComponent(base); }
+    url = url.replace(/([?&])fmt=[^&]*&?/, '$1').replace(/[?&]$/, '') + '&fmt=vtt';
+    const r = await httpGetText(url, { timeout: 7000, headers: { 'User-Agent': IT_ANDROID.ua, Referer: 'https://www.youtube.com/' } });
+    if (r.status === 200 && r.body && /^\s*WEBVTT/.test(r.body)) { const out = { body: r.body, ext: 'vtt', via: 'innertube' }; subtitleCache.set(ckey, out, 60 * 60 * 1000); return out; }
+    log.warn(`fast subs ${videoId}/${lang}: HTTP ${r.status} len=${(r.body || '').length} → old path`);
+  } catch (e) { log.warn(`fast subs ${videoId}/${lang} fail: ${String(e.message || e).split('\n')[0]}`); }
+  return null;
+}
 app.get('/captions/file', async (req, res) => {
   const videoId = String(req.query.v || '');
   const lang = String(req.query.lang || 'ar');
   const wantExt = String(req.query.ext || 'vtt').toLowerCase();
   if (!isValidVideoId(videoId)) return res.status(400).json({ error: 'Video ID غير صحيح' });
   try {
-    const info = await ensureSubtitles(videoId, await getVideoInfo(videoId));
-    const sub = await getSubtitleBody(videoId, info, lang, wantExt);
+    let sub = wantExt === 'vtt' ? await fastSubtitle(videoId, lang) : null;
+    if (sub === 'NONE') return res.status(404).json({ error: 'لا توجد ترجمة لهذه اللغة' });
+    if (!sub) { const info = await ensureSubtitles(videoId, await getVideoInfo(videoId)); sub = await getSubtitleBody(videoId, info, lang, wantExt); }
     let body = sub.body;
     let ext = sub.ext;
     if (wantExt === 'vtt' && ext !== 'vtt') {
@@ -4350,7 +4405,7 @@ async function getAltInfo(videoId) {
 // بنقرا الـ master playlist، نختار variant (صوت+صورة) لأقرب ارتفاع، وffmpeg بيحوّله لـ mp4 متقطّع للمتصفح.
 // ==========================================================================
 const hlsVarCache = new MemoryTTLCache(200);
-function httpGetText(url, headers = {}, timeout = 7000) {
+function httpGetPlain(url, headers = {}, timeout = 7000) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { agent: keepAliveAgent, timeout, headers: { 'Accept-Encoding': 'gzip', ...headers } }, (r) => {
       if ((r.statusCode || 0) >= 400) { r.resume(); return reject(new Error('HTTP ' + r.statusCode)); }
@@ -4371,7 +4426,7 @@ async function getHlsVariants(videoId) {
     const dur = Number(j && j.videoDetails && j.videoDetails.lengthSeconds) || 0;
     const live = !!(j && j.videoDetails && j.videoDetails.isLive);
     if (!man || live) { const e = new Error(live ? 'live' : (j && j.playabilityStatus && j.playabilityStatus.status) || 'no-hls'); throw e; }
-    const txt = await httpGetText(man, { 'User-Agent': ios.ua });
+    const txt = await httpGetPlain(man, { 'User-Agent': ios.ua });
     const lines = txt.split(/\r?\n/), vars = [], auds = {};
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
@@ -7508,17 +7563,32 @@ const ME_TTL = { recommended: 90 * 1000, subscriptions: 60 * 1000, history: 45 *
 const ME_FULL_CAP = 5000;
 function meInvalidate(kind) { for (const k of [...feedCache.map.keys()]) if (k.startsWith(`me_${kind}_`) || k === `me_full_${kind}`) feedCache.delete(k); }
 /* كل الفيديوهات (من غير حد 30/150): بتتجاب مرة وبتتكاشّى 5 دقايق، وطلب واحد بس بيشتغل في نفس الوقت */
+const ME_FULL_TTL = { history: 120 * 1000 };
+let meActive = Date.now();
 async function meFull(kind) {
   const key = `me_full_${kind}`, hit = feedCache.get(key); if (hit) return hit;
   return dedupe(`fill:${key}`, async () => {
     const again = feedCache.get(key); if (again) return again;
     const all = await fetchAccountList(kind, ME_FULL_CAP, { cap: ME_FULL_CAP, timeout: 280000 });
-    feedCache.set(key, all, 5 * 60 * 1000); return all;
+    feedCache.set(key, all, ME_FULL_TTL[kind] || 5 * 60 * 1000); return all;
   });
 }
+const mePool = kind => getPaginatedPool(feedCache, `me_${kind}`, (n) => fetchAccountList(kind, n, { cap: 3000, timeout: 120000 }), 1, 100, 3000, ME_TTL[kind], { maxPage: 100, tiers: [100, 300, 1000, 3000] });
+let meWarming = false;
+async function meWarm(full) {
+  if (meWarming || !cookiesReady || Date.now() - meActive > 20 * 60 * 1000) return;
+  meWarming = true;
+  try {
+    for (const kind of ['history', 'liked', 'recommended', 'subscriptions', 'watchlater']) { try { await mePool(kind); } catch {} }
+    if (full) for (const kind of ['liked', 'history']) { try { await meFull(kind); } catch {} }
+  } finally { meWarming = false; }
+}
+setTimeout(() => meWarm(true).catch(() => {}), 8000).unref();
+setInterval(() => { meWarm(true).catch(() => {}); }, 75 * 1000).unref();
 Object.keys(ACCOUNT_SOURCES).forEach(kind => {
   app.get(`/api/me/${kind}`, requireCookies, async (req, res) => {
     try {
+      meActive = Date.now();
       if (String(req.query.refresh || '') === '1') meInvalidate(kind);   // «تحديث» بيمسح كاش السيرفر فعلاً ويجيب من يوتيوب
       if (String(req.query.all || '') === '1') { const all = await meFull(kind); return res.json({ personalized: true, source: kind, count: all.length, results: all, hasMore: false, total: all.length, complete: true, fetchedAt: Date.now() }); }
       const fullHit = feedCache.get(`me_full_${kind}`);
