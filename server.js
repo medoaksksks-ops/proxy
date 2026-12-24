@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.43.0-SEC';
+const SERVER_VERSION = '13.44.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -2561,7 +2561,8 @@ app.get('/home/more', async (req, res) => {
     const out = [], seen = new Set(); const mx = Math.max(...parts.map(a => a.length), 0);
     for (let i = 0; i < mx; i++) for (const a of parts) { const v = a[i]; if (v && v.id && !seen.has(v.id)) { seen.add(v.id); out.push(v); } }
     res.set('Cache-Control', 'public, max-age=120');
-    res.json({ page, count: out.length, hasMore: page < 30, results: out });
+    const outN = out.filter(v => !shIsShort(v));
+    res.json({ page, count: outN.length, hasMore: page < 30, results: outN });
   } catch (e) { log.warn(`home/more ${page}: ${String(e.message || e).split('\n')[0]}`); res.status(502).json({ error: 'تعذّر تحميل المزيد', retryable: true }); }
 });
 
@@ -2578,7 +2579,8 @@ app.get('/home', async (req, res) => {
   try {
     const data = await getHomeFeed(region, perSection);
     log.success(`✅ Home feed done: ${region} (${data.sections.length} قسم, ${data.mixed.length} فيديو)`);
-    res.json(data);
+    const nS = v => !v || !shIsShort(v);
+    res.json({ ...data, mixed: (data.mixed || []).filter(nS), sections: (data.sections || []).map(s => ({ ...s, items: (s.items || []).filter(nS) })) });   // v13.44: من غير ريلز/شورتس
   } catch (error) {
     log.error(`Error building home feed: ${error.message}`);
     res.status(500).json({
@@ -3042,7 +3044,7 @@ app.get('/related', async (req, res) => {
   try {
     const { page, limit, results, hasMore } = await getPaginatedPool(
       infoCache, `related_${videoId}`,
-      (poolSize) => getRelatedVideos(videoId, poolSize),
+      (poolSize) => getRelatedVideos(videoId, poolSize).then(l => (l || []).filter(v => !shIsShort(v))),
       req.query.page, req.query.limit, 200, CACHE_TTL.search, { tiers: [30, 60, 120, 200], maxPage: 50 }
     );
     log.success(`✅ Related done: ${videoId} page ${page} (${results.length} نتيجة)`);
