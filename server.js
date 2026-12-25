@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.47.0-SEC';
+const SERVER_VERSION = '13.48.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3053,10 +3053,17 @@ function itPlaylistsFrom(data) {
   }
   return out;
 }
-function scoreSeriesPlaylist(c, nn, idx) {
+const SEASON_ORD = ['', 'الاول', 'الثاني', 'الثالث', 'الرابع', 'الخامس', 'السادس', 'السابع', 'الثامن'];
+function seasonOf(t) {   // رقم الجزء/الموسم اللي مكتوب في العنوان (0 = مفيش)
+  const m = t.match(/(?:الجزء|جزء|الموسم|موسم)\s*(\d{1,2}|[\u0621-\u064a]+)/);
+  if (!m) return 0; if (/^\d+$/.test(m[1])) return +m[1];
+  const i = SEASON_ORD.findIndex((w, k) => k && (nrmAr(m[1]) === nrmAr(w) || nrmAr(m[1]).startsWith(nrmAr(w).slice(0, 4)))); return i > 0 ? i : 0;
+}
+function scoreSeriesPlaylist(c, nn, idx, season) {
   const t = nrmAr(c.title), toks = nn.split(' ').filter(w => w.length > 1);
   if (!(t.includes(nn) || (toks.length > 1 && toks.every(w => t.includes(w))))) return -1e9;
   let s = 0;
+  if (season) { const so = seasonOf(t); if (so === season) s += 90; else if (so && so !== season) s -= 120; else if (season > 1) s -= 30; }
   if (/كامل|كل الحلقات|جميع الحلقات|الحلقات|حلقات/.test(t)) s += 40;
   if (/مسلسل/.test(t)) s += 15;
   if (c.count >= 10) s += 30; else if (c.count >= 5) s += 10; else if (c.count > 0) s -= 40; else s += 5;
@@ -3064,14 +3071,14 @@ function scoreSeriesPlaylist(c, nn, idx) {
   if (/مشاهد|مقاطع|اغاني|تتر|اعلان|برومو|ملخص|كواليس|لقطات|اجمل|افضل|ردود|reaction|موسيقي|اغنيه/.test(t)) s -= 80;
   return s - idx * 2;
 }
-async function resolveSeriesPlaylist(name) {
-  const key = 'ser:' + nrmAr(name), hit = serResolveCache.get(key); if (hit !== undefined) return hit || null;
+async function resolveSeriesPlaylist(name, season = 0) {
+  const key = 'ser:' + nrmAr(name) + ':' + season, hit = serResolveCache.get(key); if (hit !== undefined) return hit || null;
   return dedupe(key, async () => {
     const nn = nrmAr(name); let best = null;
-    for (const q of [`مسلسل ${name} كامل`, `مسلسل ${name} جميع الحلقات`]) {
+    for (const q of season ? [`مسلسل ${name} الجزء ${SEASON_ORD[season] || season} كامل`, `مسلسل ${name} الجزء ${season} جميع الحلقات`] : [`مسلسل ${name} كامل`, `مسلسل ${name} جميع الحلقات`]) {
       try {
         const d = await innertubeCall('search', { query: q, params: 'EgIQAw==' }, 7000);
-        const c = itPlaylistsFrom(d).map((x, i) => ({ ...x, score: scoreSeriesPlaylist(x, nn, i) })).filter(x => x.score > 0).sort((a, b) => b.score - a.score)[0];
+        const c = itPlaylistsFrom(d).map((x, i) => ({ ...x, score: scoreSeriesPlaylist(x, nn, i, season) })).filter(x => x.score > 0).sort((a, b) => b.score - a.score)[0];
         if (c && (!best || c.score > best.score)) best = c;
         if (best && best.score >= 60) break;
       } catch (e) { log.warn(`series resolve ${name}: ${String(e.message || e).split('\n')[0]}`); }
@@ -3096,13 +3103,14 @@ async function seriesEpisodes(plId, cap) {
 app.get('/series', async (req, res) => {
   const name = String(req.query.name || '').trim().slice(0, 80);
   if (!name) return res.status(400).json({ error: 'name مطلوب' });
+  const season = Math.min(Math.max(parseInt(req.query.season, 10) || 0, 0), 12);
   try {
-    const info = await resolveSeriesPlaylist(name);
+    const info = await resolveSeriesPlaylist(name, season);
     if (!info) return res.json({ fallback: true });
     if (String(req.query.cover) === '1') {
       const eps = await dedupe('sercov:' + info.id, () => seriesEpisodes(info.id, 20));
       const f = eps[0]; if (!f) return res.json({ fallback: true });
-      return res.json({ playlistId: info.id, title: info.title, channel: info.channel, thumbnail: `https://i.ytimg.com/vi/${f.id}/hqdefault.jpg`, firstId: f.id });
+      return res.json({ playlistId: info.id, title: info.title, channel: info.channel, thumbnail: `https://i.ytimg.com/vi/${f.id}/hqdefault.jpg`, firstId: f.id, total: info.count || eps.length });
     }
     const { page, limit, results, hasMore } = await getPaginatedPool(feedCache, `series_${info.id}`, n => seriesEpisodes(info.id, n).then(l => parseFlatItems(l.map(i => JSON.stringify(i)).join('\n'))), req.query.page, req.query.limit, 400, 6 * 3600 * 1000, { tiers: [60, 150, 400], maxPage: 60 });
     if (!results.length && page === 1) return res.json({ fallback: true });
