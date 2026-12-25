@@ -198,7 +198,7 @@ module.exports = function (app, D) {
       const kk = (await fbReq('GET', 'gkeys/' + req.params.id + '/' + me)) || {}, keys = [];
       for (const [ep, w] of Object.entries(kk)) { if (!w) continue; let fp = ps[w.from]; if (!fp) fp = ps[w.from] = await profile(w.from).catch(() => null); keys.push({ ep: +ep, from: w.from, fromPub: fp ? fp.pub : '', iv: w.iv, ct: w.ct }); }
       res.set('Cache-Control', 'no-store');
-      res.json({ id: req.params.id, type: g.type, owner: g.owner || '', ep: g.ep, meta: g.meta, rot: !!g.rot, rd: g.rd || {}, at: g.at || 0, members: ids.filter(m => ps[m]).map(m => Object.assign(pub(m, ps[m]), { role: g.members[m].r, j: g.members[m].j })), keys });
+      res.json({ id: req.params.id, type: g.type, owner: g.owner || '', ep: g.ep, meta: g.meta, rot: !!g.rot, set: g.set || {}, rd: g.rd || {}, at: g.at || 0, members: ids.filter(m => ps[m]).map(m => Object.assign(pub(m, ps[m]), { role: g.members[m].r, j: g.members[m].j })), keys });
     } catch (e) { fail(res, e); }
   });
   app.post('/chat/groups/:id/rotate', LK(async (req, res) => {
@@ -271,6 +271,9 @@ module.exports = function (app, D) {
     try {
       const g = await member(req, res, me); if (!g) return;
       if (+B.ep !== g.ep) return res.status(409).json({ error: 'مفاتيح الجروب اتغيّرت، جرّب تاني', ep: g.ep });
+      { const st = g.set || {}, plain = g.type === 'g' && g.members[me].r === 'm';
+        if (plain && st.ao && ['m', 'v', 'x', 'p'].includes(B.m)) return res.status(403).json({ error: 'الجروب للمشرفين بس دلوقتي' });
+        if (plain && st.img && B.mid) return res.status(403).json({ error: 'إرسال الصور والملفات ممنوع في الجروب ده' }); }
       const gid = req.params.id, id = mkId(), t = Date.now(), msg = { u: me, ep: g.ep, iv: B.iv, ct: B.ct, m: B.m, t };
       if (+B.v === 2) msg.v = 2;
       if (B.m === 'p' && g.type === 'g' && g.members[me].r === 'm') return res.status(403).json({ error: 'التثبيت للمشرفين وصاحب الجروب بس' });
@@ -315,6 +318,86 @@ module.exports = function (app, D) {
       await fbReq('PUT', 'groups/' + req.params.id + '/members/' + u + '/r', r); emit(Object.keys(g.members), { t: 'gr', g: req.params.id }); res.json({ ok: true });
     } catch (e) { fail(res, e); }
   }));
+
+  /* v13.91 — إعدادات إدارة الجروب + روابط الدعوة (المفتاح بيتغلّف بسرّ في الـ # من الرابط، السيرفر عمره ما يشوفه) */
+  app.post('/chat/groups/:id/settings', LK(async (req, res) => {
+    if (!acLimit(req, res, 30, 'k9')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type !== 'g' || (g.members[me].r !== 'o' && g.members[me].r !== 'a')) return res.status(403).json({ error: 'صاحب الجروب أو المشرفين بس' });
+      const B = req.body || {}, set = { img: B.img ? 1 : 0, emo: B.emo ? 1 : 0, ao: B.ao ? 1 : 0, inv: B.inv === 0 || B.inv === false ? 0 : 1 };
+      await fbReq('PUT', 'groups/' + req.params.id + '/set', set); emit(Object.keys(g.members), { t: 'gr', g: req.params.id }); res.json({ ok: true, set });
+    } catch (e) { fail(res, e); }
+  }));
+  const IID = /^[0-9a-f]{16}$/, TTLS = [36e5, 864e5, 7 * 864e5, 30 * 864e5];
+  app.post('/chat/groups/:id/invite', LK(async (req, res) => {
+    if (!acLimit(req, res, 30, 'k10')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type !== 'g' || (g.members[me].r !== 'o' && g.members[me].r !== 'a')) return res.status(403).json({ error: 'صاحب الجروب أو المشرفين بس يعملوا لينك دعوة' });
+      if (g.set && g.set.inv === 0) return res.status(403).json({ error: 'روابط الدعوة متقفلة في الجروب ده' });
+      const B = req.body || {}, ttl = +B.ttl; if (!TTLS.includes(ttl)) return res.status(400).json({ error: 'مدة غلط' });
+      if (+B.ep !== g.ep || !ivOk(B.iv) || !b64ok(B.ct, 400)) return res.status(409).json({ error: 'الجروب اتغيّر، حدّث وجرّب تاني', ep: g.ep });
+      const cur = (await fbReq('GET', 'ginv/' + req.params.id)) || {}, now = Date.now(), o = {}; let live = 0;
+      for (const [k, v] of Object.entries(cur)) { if (!v || v.exp < now) o['ginv/' + req.params.id + '/' + k] = null; else live++; }
+      if (live >= 10) return res.status(400).json({ error: 'عندك 10 روابط شغّالة، الغي واحد الأول' });
+      const iid = nodeCrypto.randomBytes(8).toString('hex'), max = Math.max(0, Math.min(MAXM, +B.max | 0));
+      o['ginv/' + req.params.id + '/' + iid] = { by: me, exp: now + ttl, ep: g.ep, iv: B.iv, ct: B.ct, max, used: 0, at: now };
+      await multi(o); res.json({ iid, exp: now + ttl });
+    } catch (e) { fail(res, e); }
+  }));
+  app.get('/chat/groups/:id/invites', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type !== 'g' || (g.members[me].r !== 'o' && g.members[me].r !== 'a')) return res.status(403).json({ error: 'للمشرفين بس' });
+      const cur = (await fbReq('GET', 'ginv/' + req.params.id)) || {}, now = Date.now();
+      res.set('Cache-Control', 'no-store'); res.json({ invites: Object.entries(cur).filter(([, v]) => v && v.exp > now).map(([id, v]) => ({ id, exp: v.exp, max: v.max || 0, used: v.used || 0, by: v.by })) });
+    } catch (e) { fail(res, e); }
+  });
+  app.delete('/chat/groups/:id/invite/:iid', LK(async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type !== 'g' || (g.members[me].r !== 'o' && g.members[me].r !== 'a')) return res.status(403).json({ error: 'للمشرفين بس' });
+      if (!IID.test(req.params.iid)) return res.status(400).json({ error: 'لينك غلط' });
+      await fbReq('DELETE', 'ginv/' + req.params.id + '/' + req.params.iid); res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  }));
+  const getInv = async (req, res) => {
+    if (!GID.test(req.params.id) || !IID.test(req.params.iid)) { res.status(404).json({ error: 'اللينك مش شغّال' }); return null; }
+    const v = await fbReq('GET', 'ginv/' + req.params.id + '/' + req.params.iid);
+    if (!v || v.exp < Date.now() || (v.max && v.used >= v.max)) { res.status(410).json({ error: 'اللينك ده خلص أو اتلغى' }); return null; }
+    const g = await fbReq('GET', 'groups/' + req.params.id);
+    if (!g || !g.members || g.type !== 'g' || (g.set && g.set.inv === 0)) { res.status(410).json({ error: 'اللينك ده خلص أو اتلغى' }); return null; }
+    return { v, g };
+  };
+  app.get('/chat/invite/:id/:iid', async (req, res) => {
+    if (!acLimit(req, res, 40, 'k11')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const r = await getInv(req, res); if (!r) return;
+      res.set('Cache-Control', 'no-store');
+      res.json({ ep: r.v.ep, iv: r.v.iv, ct: r.v.ct, exp: r.v.exp, meta: r.g.meta, n: Object.keys(r.g.members).length, already: !!r.g.members[me], gep: r.g.ep });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/invite/:id/:iid/join', LK(async (req, res) => {
+    if (!acLimit(req, res, 15, 'k12')) return;
+    const me = await acAuth(req, res); if (!me) return;
+    try {
+      const r = await getInv(req, res); if (!r) return; const { v, g } = r, gid = req.params.id;
+      if (g.members[me]) return res.json({ ok: true, id: gid, already: true });
+      if (!wrapOk(req.body && req.body.wrap)) return res.status(400).json({ error: 'مفاتيح ناقصة' });
+      if (Object.keys(g.members).length >= MAXM) return res.status(400).json({ error: 'الجروب اتملى (لحد ' + MAXM + ')' });
+      if (await isBanned(me)) return res.status(403).json({ error: 'حسابك موقوف' });
+      const p = await profile(me); if (!p || !p.pub) return res.status(400).json({ error: 'فعّل الدردشة المشفّرة الأول' });
+      if (Object.keys((await fbReq('GET', 'ugroups/' + me)) || {}).length >= MAXG) return res.status(400).json({ error: 'وصلت للحد الأقصى من المحادثات' });
+      const o = { ['groups/' + gid + '/members/' + me]: { r: 'm', j: Date.now() }, ['ugroups/' + me + '/' + gid]: 1, ['groups/' + gid + '/rot']: true, ['gkeys/' + gid + '/' + me + '/' + v.ep]: { from: me, iv: req.body.wrap.iv, ct: req.body.wrap.ct }, ['ginv/' + gid + '/' + req.params.iid + '/used']: (v.used || 0) + 1 };
+      await multi(o); emit([...Object.keys(g.members), me], { t: 'gr', g: gid }); res.json({ ok: true, id: gid });
+    } catch (e) { fail(res, e); }
+  }));
   async function prune(gid) {
     const ks = Object.keys((await fbReq('GET', 'gmsgs/' + gid + '?shallow=true')) || {}).sort();
     if (ks.length <= KEEP) return;
@@ -331,6 +414,7 @@ module.exports = function (app, D) {
     if (!b64ok(d, 2600000)) return res.status(413).json({ error: 'الملف كبير (الحد حوالي 1.9 ميجا)' });
     try {
       const g = await member(req, res, me); if (!g) return;
+      if (g.type === 'g' && g.members[me].r === 'm' && g.set && (g.set.img || g.set.ao)) return res.status(403).json({ error: 'إرسال الصور والملفات ممنوع في الجروب ده' });
       const id = mkId(); await fbReq('PUT', 'gmedia/' + req.params.id + '/' + id, { d, u: me, t: Date.now() }); res.json({ id });
     } catch (e) { fail(res, e); }
   });
