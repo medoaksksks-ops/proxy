@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.44.0-SEC';
+const SERVER_VERSION = '13.46.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3031,6 +3031,86 @@ app.get('/shorts', async (req, res) => {
 });
 /* شورتس: التسخين اتشال (الموقع مبقاش بيستخدم الشورتس) */
 
+
+/* ===== v13.45: مسلسلات — قايمة التشغيل الحقيقية بتاعة المسلسل (قناة واحدة، الحلقات مرتبة) =====
+   بنبحث في يوتيوب عن «قوائم تشغيل» باسم المسلسل، نختار الأنسب (العنوان فيه الاسم + عدد حلقات معقول + مش مقاطع)، وبعدين نقرا حلقاتها بالترتيب. */
+const serResolveCache = new MemoryTTLCache(500);
+const nrmAr = s => String(s || '').toLowerCase().replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+const epNumAr = t => { const s = String(t || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)); const m = s.match(/(?:حلقة|حلقه|الحلقة|الحلقه|episode|ep\.?|e)\s*[#:\-]?\s*(\d{1,3})(?!\d)/i) || s.match(/#\s*(\d{1,3})(?!\d)/); return m ? +m[1] : 0; };
+function itPlaylistsFrom(data) {
+  const out = [], seen = new Set();
+  for (const r of itFindAll(data, 'playlistRenderer')) {
+    if (!r || !r.playlistId || seen.has(r.playlistId)) continue; seen.add(r.playlistId);
+    out.push({ id: r.playlistId, title: itText(r.title), channel: itText(r.shortBylineText || r.longBylineText), count: parseInt(String(r.videoCount || itText(r.videoCountText) || '').replace(/\D/g, ''), 10) || 0 });
+  }
+  for (const l of itFindAll(data, 'lockupViewModel')) {
+    if (!l || !String(l.contentType || '').includes('PLAYLIST') || !l.contentId || seen.has(l.contentId)) continue; seen.add(l.contentId);
+    const md = l.metadata && l.metadata.lockupMetadataViewModel;
+    const parts = itFindAll(md && md.metadata, 'metadataParts').flat().map(x => itText(x && x.text));
+    const badges = itFindAll(l.contentImage, 'thumbnailBadgeViewModel').map(b => itText(b && b.text));
+    const cnt = badges.map(b => (String(b).match(/(\d[\d,٬]*)\s*(videos?|فيديو)/i) || [])[1]).find(Boolean);
+    out.push({ id: l.contentId, title: itText(md && md.title), channel: parts[0] || '', count: parseInt(String(cnt || '').replace(/\D/g, ''), 10) || 0 });
+  }
+  return out;
+}
+function scoreSeriesPlaylist(c, nn, idx) {
+  const t = nrmAr(c.title), toks = nn.split(' ').filter(w => w.length > 1);
+  if (!(t.includes(nn) || (toks.length > 1 && toks.every(w => t.includes(w))))) return -1e9;
+  let s = 0;
+  if (/كامل|كل الحلقات|جميع الحلقات|الحلقات|حلقات/.test(t)) s += 40;
+  if (/مسلسل/.test(t)) s += 15;
+  if (c.count >= 10) s += 30; else if (c.count >= 5) s += 10; else if (c.count > 0) s -= 40; else s += 5;
+  if (c.count > 200) s -= 15;
+  if (/مشاهد|مقاطع|اغاني|تتر|اعلان|برومو|ملخص|كواليس|لقطات|اجمل|افضل|ردود|reaction|موسيقي|اغنيه/.test(t)) s -= 80;
+  return s - idx * 2;
+}
+async function resolveSeriesPlaylist(name) {
+  const key = 'ser:' + nrmAr(name), hit = serResolveCache.get(key); if (hit !== undefined) return hit || null;
+  return dedupe(key, async () => {
+    const nn = nrmAr(name); let best = null;
+    for (const q of [`مسلسل ${name} كامل`, `مسلسل ${name} جميع الحلقات`]) {
+      try {
+        const d = await innertubeCall('search', { query: q, params: 'EgIQAw==' }, 7000);
+        const c = itPlaylistsFrom(d).map((x, i) => ({ ...x, score: scoreSeriesPlaylist(x, nn, i) })).filter(x => x.score > 0).sort((a, b) => b.score - a.score)[0];
+        if (c && (!best || c.score > best.score)) best = c;
+        if (best && best.score >= 60) break;
+      } catch (e) { log.warn(`series resolve ${name}: ${String(e.message || e).split('\n')[0]}`); }
+    }
+    serResolveCache.set(key, best || 0, best ? 12 * 3600 * 1000 : 10 * 60 * 1000);
+    return best;
+  });
+}
+async function seriesEpisodes(plId, cap) {
+  let data = await innertubeCall('browse', { browseId: 'VL' + plId }, 8000);
+  const items = [], seen = new Set();
+  const add = d => { for (const it of itItems(d)) if (!seen.has(it.id) && !/^\[(private|deleted) video\]$/i.test(String(it.title).trim())) { seen.add(it.id); items.push(it); } };
+  add(data); let token = itContinuation(data);
+  for (let pg = 0; items.length < cap && token && pg < 8; pg++) { data = await innertubeCall('browse', { continuation: token }, 8000); add(data); token = itContinuation(data); }
+  const nums = items.map(i => epNumAr(i.title));
+  if (items.length > 2 && nums.filter(Boolean).length >= items.length * 0.7) {
+    const seenEp = new Set(), idx = items.map((it, i) => [it, nums[i] || 1e6 + i]).sort((a, b) => a[1] - b[1]).filter(([it, n]) => n >= 1e6 || (!seenEp.has(n) && seenEp.add(n)));
+    return idx.map(x => x[0]).slice(0, cap);
+  }
+  return items.slice(0, cap);
+}
+app.get('/series', async (req, res) => {
+  const name = String(req.query.name || '').trim().slice(0, 80);
+  if (!name) return res.status(400).json({ error: 'name مطلوب' });
+  try {
+    const info = await resolveSeriesPlaylist(name);
+    if (!info) return res.json({ fallback: true });
+    if (String(req.query.cover) === '1') {
+      const eps = await dedupe('sercov:' + info.id, () => seriesEpisodes(info.id, 20));
+      const f = eps[0]; if (!f) return res.json({ fallback: true });
+      return res.json({ playlistId: info.id, title: info.title, channel: info.channel, thumbnail: `https://i.ytimg.com/vi/${f.id}/hqdefault.jpg`, firstId: f.id });
+    }
+    const { page, limit, results, hasMore } = await getPaginatedPool(feedCache, `series_${info.id}`, n => seriesEpisodes(info.id, n).then(l => parseFlatItems(l.map(i => JSON.stringify(i)).join('\n'))), req.query.page, req.query.limit, 400, 6 * 3600 * 1000, { tiers: [60, 150, 400], maxPage: 60 });
+    if (!results.length && page === 1) return res.json({ fallback: true });
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json({ playlistId: info.id, title: info.title, channel: info.channel, total: info.count, page, limit, count: results.length, hasMore, results });
+  } catch (e) { log.warn(`series ${name}: ${String(e.message || e).split('\n')[0]}`); res.json({ fallback: true }); }
+});
+
 app.get('/related', async (req, res) => {
   const { v: videoId } = req.query;
 
@@ -5776,6 +5856,20 @@ app.get('/video/source', async (req, res) => {
 // لا يجلب معلومات الفيديو الكاملة؛ يحل رابط البث فقط ثم يمرّر البايتات.
 // ?direct=1 لو عايز redirect لجوجل بدل الـ proxy.
 // ==========================================================================
+// v13.46: تسخين التشغيل مسبقًا (hover/لمس/الفيديو التالي) → /video/quick بعدها بيلاقي الرابط جاهز في الكاش
+const warmSeen = new MemoryTTLCache(500);
+app.get('/video/prewarm', (req, res) => {
+  const videoId = String(req.query.v || '');
+  if (!isValidVideoId(videoId)) return res.status(400).json({ ok: false });
+  res.setHeader('Cache-Control', 'no-store');
+  if (!warmSeen.get(videoId) && !liveIdHints.has(videoId)) {
+    warmSeen.set(videoId, 1, 3 * 60 * 1000);
+    getFastStreamUrl(videoId, { noRerun: true, fast: true }).catch(() => {});
+    prewarmPlayback(videoId);
+  }
+  res.json({ ok: true });
+});
+
 app.get('/video/quick', async (req, res) => {
   const videoId = String(req.query.v || '');
   if (!isValidVideoId(videoId)) {
@@ -7154,7 +7248,9 @@ app.get('/api/prefetch', async (req, res) => {
   res.json({ id, queued: true });
   setImmediate(() => {
     getRelatedVideos(id, 16).catch(() => {});
-    getVideoInfo(id).catch(() => {}).then(() => getFastStreamUrl(id, { noRerun: true })).catch(() => {});
+    // v13.46: الرابط السريع (innertube) بالتوازي مع yt-dlp — مش بعده
+    getFastStreamUrl(id, { noRerun: true, fast: true }).catch(() => {});
+    prewarmPlayback(id);
   });
 });
 
