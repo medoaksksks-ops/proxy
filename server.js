@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.50.0-STABLE';
+const SERVER_VERSION = '13.51.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -6140,13 +6140,16 @@ app.get('/video', async (req, res) => {
           if (selected.mode === 'direct' && Math.abs(Number(selected.actualHeight) - h) <= tol) {
             const dUrl = usableDirectUrl((info.formats || []).find(f => String(f.format_id) === selected.videoFormatId));
             const urls = dUrl ? [dUrl] : await getFormatUrls(videoId, selected.videoFormatId, { strict: true });
-            if (!(await verifyUrl(urls[0]))) throw new Error('direct stream rejected by upstream (403)');
-            if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: selected.actualHeight, mode: 'direct', resolved: true });
-            if (wantDirect) return redirectToCdn(res, urls[0], { mode: 'direct-cdn', quality: selected.actualHeight });
-            res.setHeader('X-Video-Quality', `${selected.actualHeight}p`);
-            res.setHeader('X-Requested-Quality', `${h}p`);
-            res.setHeader('X-Stream-Mode', 'proxy-quality');
-            return streamFromUpstream(req, res, urls[0], 0, videoDuration);
+            // v13.51: قبل كده الرفض (403) كان بيرمي error ويتخطى باقي المحاولات (دمج/yt-dlp -g) → الجودة بتفشل فوراً. دلوقتي بنكمّل.
+            if (await verifyUrl(urls[0])) {
+              if (probe) return res.json({ probe: true, id: videoId, requestedQuality: h, actualQuality: selected.actualHeight, mode: 'direct', resolved: true });
+              if (wantDirect) return redirectToCdn(res, urls[0], { mode: 'direct-cdn', quality: selected.actualHeight });
+              res.setHeader('X-Video-Quality', `${selected.actualHeight}p`);
+              res.setHeader('X-Requested-Quality', `${h}p`);
+              res.setHeader('X-Stream-Mode', 'proxy-quality');
+              return streamFromUpstream(req, res, urls[0], 0, videoDuration);
+            }
+            log.warn(`direct ${h}p اترفض (403) → أكمل بمسارات الدمج/yt-dlp`);
           }
           // أسرع مسار: روابط الفيديو والصوت موجودة في نفس ميتاداتا الاستخراج
           const vUrl = usableDirectUrl((info.formats || []).find(f => String(f.format_id) === selected.videoFormatId));
@@ -6193,6 +6196,19 @@ app.get('/video', async (req, res) => {
 
       // التشغيل الافتراضي فشل بالكامل → نرجّع السبب الحقيقي (يوتيوب رفض/خاص/محذوف) مش رسالة جودة مضللة
       if (defaultFallback) throw (fastErr || new Error('Video unavailable'));
+      // v13.51: الجودة المطلوبة فشلت → شغّل فوراً المسار السريع الشغّال (~360p) بدل سلسلة redirects (كل واحدة كانت بتضيف ثواني وبتفشل برضه)
+      if (!probe && !wantDirect && !res.headersSent) {
+        try {
+          const fu = await getFastStreamUrl(videoId);
+          if (fu) {
+            log.warn(`quality ${h}p فشلت → تشغيل المسار السريع (~360p) فوراً`);
+            res.setHeader('X-Requested-Quality', `${h}p`); res.setHeader('X-Quality-Fallback', '360p');
+            res.setHeader('X-Stream-Mode', 'proxy-fast'); res.setHeader('X-Video-Quality', '360p');
+            recordPerf('video-quality', Date.now() - requestStartedAt, true);
+            return streamFromUpstream(req, res, fu, 0, videoDuration, { onForbidden: async () => { forgetVideo(videoId); return getFastStreamUrl(videoId); } });
+          }
+        } catch (e) { log.warn(`fast fallback ${videoId}: ${String(e.message || e).split('\n')[0]}`); }
+      }
       // v13.29: الجودة المطلوبة فشلت → نزّل تلقائي للجودة الأقل (بدل ما العميل يستنى ويضطر يغيّرها بإيده)
       if (!probe && !wantDirect && h > 144 && !res.headersSent) {
         const depth = Number(req.query.fbd || 0);
