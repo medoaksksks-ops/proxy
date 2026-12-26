@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.52.0-STABLE';
+const SERVER_VERSION = '13.53.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -3171,7 +3171,11 @@ app.get('/related', async (req, res) => {
   try {
     const { page, limit, results, hasMore } = await getPaginatedPool(
       infoCache, `related_${videoId}`,
-      (poolSize) => getRelatedVideos(videoId, poolSize).then(l => (l || []).filter(v => !shIsShort(v))),
+      (poolSize) => getRelatedVideos(videoId, poolSize).then(l => {   // v13.53: من غير الفيديو نفسه ولا تكرار، والنتيجة الفاضية متتكاشّش (كانت بتفضل «مفيش اقتراحات» لحد ما الكاش يخلص)
+        const seen = new Set([videoId]), out = (l || []).filter(v => v && v.id && !seen.has(v.id) && seen.add(v.id) && !shIsShort(v));
+        if (!out.length) throw new Error('related empty');
+        return out;
+      }),
       req.query.page, req.query.limit, 200, CACHE_TTL.search, { tiers: [30, 60, 120, 200], maxPage: 50 }
     );
     log.success(`✅ Related done: ${videoId} page ${page} (${results.length} نتيجة)`);
