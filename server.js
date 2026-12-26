@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.48.0-SEC';
+const SERVER_VERSION = '13.49.0-SEC';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -5894,9 +5894,19 @@ app.get('/video/quick', async (req, res) => {
     catch (e) {
       if (!e.noProgressive && /Live stream/.test(String(e.message))) throw e;
       // مفيش progressive: نكمّل بنفس الطلب على مسار الجودات (دمج فيديو+صوت 360p) بدل رحلة فشل + محاولة تانية من العميل
-      const u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', '360'); u.searchParams.set('fast', '1'); u.pathname = '/video';
-      req.url = u.pathname + u.search; req.originalUrl = req.url;
-      return app.handle(req, res, () => res.status(502).json({ error: 'تعذّر تشغيل الفيديو بسرعة', retryable: true }));
+      // v13.49: سلّم داخلي على السيرفر: 360 ثم 240 — أول جودة تشتغل بتتبعت على طول والمتصفح مش بيغيّر جودة
+      const tryQ = (qs) => {
+        const q = qs[0], u = new URL(req.originalUrl, 'http://x'); u.searchParams.set('quality', q); u.searchParams.set('fast', '1'); u.pathname = '/video';
+        req.url = u.pathname + u.search;
+        if (qs.length > 1) {
+          const origStatus = res.status.bind(res), origJson = res.json.bind(res); let code = 200;
+          const restore = () => { res.status = origStatus; res.json = origJson; };
+          res.status = (c) => { code = c; return origStatus(c); };
+          res.json = (body) => { if (code >= 500 && !res.headersSent) { restore(); res.statusCode = 200; log.warn(`quick ${videoId}: ${q}p failed, trying ${qs[1]}p`); return tryQ(qs.slice(1)); } restore(); return origJson(body); };
+        }
+        return app.handle(req, res, () => res.status(502).json({ error: 'تعذّر تشغيل الفيديو بسرعة', retryable: true }));
+      };
+      return tryQ(['360', '240']);
     }
     res.setHeader('X-Stream-Mode', 'proxy-fast');
     res.setHeader('X-Video-Quality', '360p');
