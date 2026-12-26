@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.49.0-SEC';
+const SERVER_VERSION = '13.50.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -35,6 +35,28 @@ app.disable('x-powered-by');
 app.set('etag', false);
 app.set('trust proxy', true);
 app.set('query parser', 'simple');
+
+// v13.50: /healthz خفيف جداً (من غير أي تحقق) — Railway يستخدمه يعرف لو العملية علقت فيعيد تشغيلها
+app.get('/healthz', (req, res) => { res.set('Cache-Control', 'no-store'); res.status(200).type('text/plain').send('ok'); });
+// v13.50: تخفيف الحمل — لو رام الحاوية قربت من الحد (>93%) نرفض الجلسات الجديدة التقيلة بـ 503 + Retry-After
+// بدل ما العملية تتقتل وتقع على كل المستخدمين. طلبات الـ Range (تكملة تشغيل/seek) بتعدّي.
+let __shedUntil = 0, __shedCount = 0;
+app.use((req, res, next) => {
+  if (req.headers.range || !/^\/(video|download|api\/download)(\/|$)/.test(req.path)) return next();
+  const now = Date.now();
+  if (now > __shedUntil) {
+    try {
+      const lim = containerMemMb();
+      if (lim > 0 && lim < 16384 && containerUsedMb() > lim * 0.93) __shedUntil = now + 4000;
+    } catch {}
+  }
+  if (now < __shedUntil) {
+    __shedCount++;
+    res.set('Retry-After', '3');
+    return res.status(503).json({ error: 'السيرفر مضغوط لحظياً، جرّب بعد ثواني', retryable: true });
+  }
+  next();
+});
 
 // ==========================================================================
 // 🌐 CORS — السماح للـ Frontend من أي دومين بالاتصال بالسيرفر
@@ -1345,7 +1367,24 @@ async function waitSettled(info, ms) {
   await Promise.race([info.__settle.catch(() => {}), new Promise(r => setTimeout(r, ms))]);
 }
 
+// v13.50: فيديوهات ميتة (members-only / خاص / محذوف) منكرّرش تجربتها: 5 clients × ~12ث كانت بتتكرر مع كل طلب
+const DEAD_VIDEO_RE = /join this channel|members[- ]only|private video|video has been removed|account associated with this video has been terminated|no longer available|video unavailable|this video is not available|removed by the uploader/i;
+const deadVideos = new Map();   // id → { msg, until }
 async function getVideoInfo(videoId) {
+  const d = deadVideos.get(videoId);
+  if (d && d.until > Date.now()) { const e = new Error(d.msg); e.deadVideo = true; throw e; }
+  if (d) deadVideos.delete(videoId);
+  try { return await getVideoInfoRaw(videoId); }
+  catch (e) {
+    const m = String(e && (e.message || e) || '');
+    if (!e.deadVideo && DEAD_VIDEO_RE.test(m)) {
+      if (deadVideos.size > 500) deadVideos.delete(deadVideos.keys().next().value);
+      deadVideos.set(videoId, { msg: m.slice(0, 300), until: Date.now() + 10 * 60 * 1000 });
+    }
+    throw e;
+  }
+}
+async function getVideoInfoRaw(videoId) {
   const key = `raw_info_v4_${videoId}`;
   const cached = infoCache.get(key);
   if (cached) return cached;
@@ -1416,7 +1455,7 @@ async function getVideoInfo(videoId) {
     }
 
     if (!results.length) {
-      const fbDeadline = Date.now() + 60000;
+      const fbDeadline = (lastErr && DEAD_VIDEO_RE.test(String(lastErr.message || ''))) ? 0 : Date.now() + 60000;   // v13.50: فيديو ميت → من غير fallbacks
       for (const plan of fallbackPlans) {
         if (Date.now() > fbDeadline) break;
         try { results.push(await runPlan(plan, 40000)); break; }
@@ -6662,6 +6701,7 @@ app.get('/health', (req, res) => {
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     ytdlpReady: Boolean(ytdlpState.version),
+    heapMb: Math.round(v8.getHeapStatistics().used_heap_size / 1048576), heapLimitMb: Math.round(HEAP_LIMIT_MB), shed: __shedCount, deadVideos: deadVideos.size,
     ytdlp: { bin: ytdlpState.bin, version: ytdlpState.version, remoteComponents: ytdlpState.remoteComponents, lastError: ytdlpState.lastError, updatedAt: ytdlpState.updatedAt ? new Date(ytdlpState.updatedAt).toISOString() : null },
     ytdlpVersion: ytdlpState.version,   // مكاشّة: execFileSync كان بيقفّل الـ event loop (وبيبطّأ الستريمنج) مع كل /health
     nodeVersion: process.version,
@@ -8348,6 +8388,34 @@ setInterval(() => {
     if (global.gc) try { global.gc(); } catch {}
   }
 }, 8000).unref();
+
+// v13.50: حارس الـ heap + مراقب تأخر الـ event loop
+// قبل كده الـ heap كان حده 320MB ثابت: لو الكاشات عدّته Node بتقع فجأة (من غير أي لوج) والمستخدمين يشوفوا السيرفر "واقف".
+const v8 = require('v8');
+const HEAP_LIMIT_MB = v8.getHeapStatistics().heap_size_limit / 1048576;
+let __lastHeapTrim = 0;
+setInterval(() => {
+  try {
+    const hs = v8.getHeapStatistics();
+    const usedPct = hs.used_heap_size / hs.heap_size_limit;
+    if (usedPct > 0.72 && Date.now() - __lastHeapTrim > 15000) {
+      __lastHeapTrim = Date.now();
+      const n = [infoCache, searchCache, streamCache, fastStreamCache, channelCache, channelMetaCache, subtitleCache, feedCache, itCmCache, itMetaCache, altCache, urlMeta].reduce((a, c) => a + (c && c.trim ? c.trim(usedPct > 0.85 ? 0.9 : 0.6) : 0), 0);
+      if (global.gc) try { global.gc(); } catch {}
+      log.warn(`🧠 heap ${Math.round(hs.used_heap_size / 1048576)}MB (${Math.round(usedPct * 100)}% من ${Math.round(HEAP_LIMIT_MB)}MB) → حذفت ${n} عنصر من الكاش`);
+    }
+  } catch {}
+}, 5000).unref();
+{
+  let lagLast = Date.now(), lagWarnAt = 0;
+  setInterval(() => {
+    const now = Date.now(), lag = now - lagLast - 1000; lagLast = now;
+    if (lag > 1500 && now - lagWarnAt > 10000) {
+      lagWarnAt = now;
+      log.warn(`⏱ event loop اتأخر ${lag}ms (شغل متزامن تقيل أو ضغط رام) — shed=${__shedCount}`);
+    }
+  }, 1000).unref();
+}
 
 // yt-dlp: اقرا النسخة/الإمكانيات الأول، وبعدين حدّث في الخلفية (مش بيعطّل أي طلب)
 (async () => {
