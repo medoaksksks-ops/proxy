@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.51.0-STABLE';
+const SERVER_VERSION = '13.52.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -6062,6 +6062,17 @@ app.get('/video', async (req, res) => {
 
       const fastMode = req.query.fast === '1';
       let altHad = false;
+      // v13.51: 360p = أكتر جودة مستخدمة → مسار progressive السريع مباشرة (من غير yt-dlp/alt/hls/دمج)
+      if (h === 360 && !probe && !wantDirect && !res.headersSent) {
+        try {
+          const fu = await getFastStreamUrl(videoId);
+          if (fu) {
+            res.setHeader('X-Stream-Mode', 'proxy-fast'); res.setHeader('X-Video-Quality', '360p'); res.setHeader('X-Requested-Quality', '360p');
+            recordPerf('video-quality', Date.now() - requestStartedAt, true);
+            return streamFromUpstream(req, res, fu, 0, videoDuration, { onForbidden: async () => { forgetVideo(videoId); return getFastStreamUrl(videoId); } });
+          }
+        } catch (e) { log.warn(`360p fast ${videoId}: ${String(e.message || e).split('\n')[0]}`); }
+      }
       // 1) progressive بنفس الارتفاع فقط (لو موجود) — في الوضع السريع بنتخطى yt-dlp ونروح للمسار المباشر
       try {
         const q = fastMode ? null : await getQualityStreamUrl(videoId, h);
