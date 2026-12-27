@@ -463,6 +463,7 @@ module.exports = function (app, D) {
   /* ---- لوحة الأدمن: المستخدمين / حظر / مسح (لصاحب الموقع بس) ---- */
   const owner = (req, res) => { if (!req.isOwner) { res.status(403).json({ error: 'للأدمن بس' }); return false; } return true; };
   const isOwnerUser = async u => { const r = await fbReq('GET', 'users/' + u).catch(() => null); return !!(r && OWN.has(String(r.name || '').toLowerCase())); };
+  app.get('/admin/whoami', (req, res) => { if (!owner(req, res)) return; res.json({ ok: true }); });
   app.get('/admin/users', async (req, res) => {
     if (!owner(req, res)) return;
     try {
