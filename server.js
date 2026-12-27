@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.53.0-STABLE';
+const SERVER_VERSION = '13.54.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -169,7 +169,8 @@ async function gateUser(tok, ip) {
   return sd.u;
 }
 app.use(async (req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin'); res.setHeader('Permissions-Policy', 'geolocation=(), payment=(), usb=(), interest-cohort=()');
+  if (String(req.headers['x-forwarded-proto'] || '').startsWith('https')) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   if (req.method === 'OPTIONS') return next();
   req.originalUrl = req.originalUrl.replace(/([?&])tk=[a-f0-9]+/, '$1tk=_');   // التوكن ميظهرش في اللوجات
   const ip = gateIp(req);
@@ -7132,6 +7133,12 @@ function acLimit(req, res, max = 12, win = 60000) {
   if (a.length > max) { res.status(429).json({ error: 'محاولات كتير، استنى دقيقة وجرّب تاني' }); return false; }
   return true;
 }
+/* v13.54: قفل الحساب بعد محاولات دخول غلط (حماية من تخمين الباسورد): 5 من نفس الجهاز أو 12 إجمالي خلال 15 دقيقة */
+const acFails = new Map(), AC_WIN = 15 * 60000;
+function acFailGet(k) { const a = (acFails.get(k) || []).filter(t => Date.now() - t < AC_WIN); if (a.length) acFails.set(k, a); else acFails.delete(k); return a; }
+function acLocked(key, ip) { const a = acFailGet('a:' + key).length, b = acFailGet('i:' + key + '|' + ip).length; return a >= 12 || b >= 5; }
+function acFailAdd(key, ip) { for (const k of ['a:' + key, 'i:' + key + '|' + ip]) { const a = acFailGet(k); a.push(Date.now()); acFails.set(k, a); } if (acFails.size > 20000) acFails.clear(); }
+function acFailClear(key, ip) { acFails.delete('a:' + key); acFails.delete('i:' + key + '|' + ip); }
 const acHash = (pw, salt) => new Promise((ok, no) => nodeCrypto.scrypt(pw, salt, 32, { N: 16384 }, (e, k) => e ? no(e) : ok(k)));
 const acTokHash = t => nodeCrypto.createHash('sha256').update(String(t)).digest('hex');
 async function acAuth(req, res) {
@@ -7150,6 +7157,7 @@ app.post('/auth/enter', async (req, res) => {
   if (!isD(dv) && (pw.length < 4 || pw.length > 100)) return res.status(400).json({ error: 'الباسورد 4 حروف على الأقل' });
   const key = 'u' + acHex(name.toLowerCase());
   try {
+    const ipx = gateIp(req); if (acLocked(key, ipx)) { res.set('Retry-After', '900'); return res.status(429).json({ error: 'محاولات دخول غلط كتير. استنى 15 دقيقة وجرّب تاني' }); }
     if (await fbReq('GET', 'bans/' + key)) return res.status(403).json({ error: 'الحساب ده موقوف' });
     let u = await fbReq('GET', 'users/' + key), created = false; const mode = String(B.mode || '');
     if (!u && mode === 'login') return res.status(404).json({ error: 'الحساب ده مش موجود. اضغط رجوع واختار «مستخدم جديد»' });
@@ -7163,12 +7171,13 @@ app.post('/auth/enter', async (req, res) => {
       await fbReq('PUT', 'users/' + key, u); created = true;
     } else if (isD(dv)) {
       if (!u.v) return res.status(401).json({ error: 'حسابك قديم — هنحدّثه', legacy: true });
-      if (!(await same(dv, u))) return res.status(401).json({ error: 'الباسورد غلط' });
+      if (!(await same(dv, u))) { acFailAdd(key, ipx); return res.status(401).json({ error: 'الباسورد غلط' }); }
     } else {
       if (u.v) return res.status(400).json({ error: 'حدّث الصفحة (Ctrl+F5) وجرّب تاني' });
-      if (!(await same(pw, u))) return res.status(401).json({ error: 'الباسورد غلط' });
+      if (!(await same(pw, u))) { acFailAdd(key, ipx); return res.status(401).json({ error: 'الباسورد غلط' }); }
       if (isD(up)) { const salt = nodeCrypto.randomBytes(16).toString('hex'); await fbReq('PATCH', 'users/' + key, { salt, h: (await acHash(up, salt)).toString('hex'), v: 2 }); }
     }
+    acFailClear(key, ipx);
     const tok = nodeCrypto.randomBytes(32).toString('hex');
     await fbReq('PUT', 'sessions/' + acTokHash(tok), { u: key, at: Date.now() });
     res.json({ token: tok, username: u.name, created, u: key });

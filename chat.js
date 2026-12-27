@@ -117,8 +117,21 @@ module.exports = function (app, D) {
       if (h.length !== o.length || !nodeCrypto.timingSafeEqual(h, o)) return res.status(401).json({ error: 'الباسورد القديم غلط' });
       const salt = nodeCrypto.randomBytes(16).toString('hex'), upd = { ['users/' + u + '/salt']: salt, ['users/' + u + '/h']: (await acHash(B.nw, salt)).toString('hex') };
       if (b64ok(B.wrapped, 2000) && b64ok(B.iv, 40)) { upd['ekeys/' + u + '/wrapped'] = B.wrapped; upd['ekeys/' + u + '/iv'] = B.iv; if (+B.k === 2) { upd['ekeys/' + u + '/k'] = 2; upd['ekeys/' + u + '/kdf'] = 600000; } }
-      await multi(upd); res.json({ ok: true });
+      await multi(upd);
+      const tk = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim(); await killSessions(u, /^[a-f0-9]{64}$/.test(tk) ? nodeCrypto.createHash('sha256').update(tk).digest('hex') : undefined).catch(() => {});   // تغيير الباسورد = خروج من كل الأجهزة التانية
+      res.json({ ok: true });
     } catch (e) { fail(res, e); }
+  });
+  app.post('/auth/logout-all', async (req, res) => {   // خروج من كل الأجهزة (بتفضل الجلسة الحالية)
+    if (!acLimit(req, res, 6, 'k13')) return;
+    const u = await acAuth(req, res); if (!u) return;
+    const tk = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    try { await killSessions(u, /^[a-f0-9]{64}$/.test(tk) ? nodeCrypto.createHash('sha256').update(tk).digest('hex') : undefined); res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
+  app.get('/auth/sessions', async (req, res) => {   // عدد الأجهزة المسجّلة
+    if (!acLimit(req, res, 20, 'k14')) return;
+    const u = await acAuth(req, res); if (!u) return;
+    try { const ss = (await fbReq('GET', 'sessions')) || {}; res.set('Cache-Control', 'no-store'); res.json({ n: Object.values(ss).filter(v => v && v.u === u).length }); } catch (e) { fail(res, e); }
   });
 
   /* ---- مفاتيح E2E (الخاص متغلّف بباسوردك — السيرفر مبيعرفش يفتحه) ---- */
@@ -464,8 +477,8 @@ module.exports = function (app, D) {
       res.set('Cache-Control', 'no-store'); res.json({ users: out.slice(0, 500), total: out.length });
     } catch (e) { fail(res, e); }
   });
-  async function killSessions(u) {
-    const ss = (await fbReq('GET', 'sessions')) || {}, o = {}; for (const [h, v] of Object.entries(ss)) if (v && v.u === u) o['sessions/' + h] = null;
+  async function killSessions(u, keep) {
+    const ss = (await fbReq('GET', 'sessions')) || {}, o = {}; for (const [h, v] of Object.entries(ss)) if (v && v.u === u && h !== keep) o['sessions/' + h] = null;
     if (Object.keys(o).length) await multi(o);
     gateClear(); const set = subs.get(u); if (set) { for (const r of set) { try { r.end(); } catch {} } subs.delete(u); }
   }
