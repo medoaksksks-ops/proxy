@@ -482,6 +482,33 @@ module.exports = function (app, D) {
     if (Object.keys(o).length) await multi(o);
     gateClear(); const set = subs.get(u); if (set) { for (const r of set) { try { r.end(); } catch {} } subs.delete(u); }
   }
+  /* ---- إشعار عام لكل مستخدمي الموقع (الأدمن بيبعت، والكل بيشوفه) ---- */
+  let bcCache = { t: 0, list: [] };
+  const bcList = async () => {
+    if (Date.now() - bcCache.t < 30000) return bcCache.list;
+    const o = (await fbReq('GET', 'broadcasts').catch(() => null)) || {};
+    bcCache = { t: Date.now(), list: Object.entries(o).filter(([, v]) => v && v.title).map(([id, v]) => ({ id, t: v.t || 0, title: v.title, body: v.body || '', go: v.go || '' })).sort((a, b) => b.t - a.t).slice(0, 15) };
+    return bcCache.list;
+  };
+  app.get('/broadcasts', async (req, res) => {
+    try { res.set('Cache-Control', 'public, max-age=20'); res.json({ list: await bcList() }); } catch (e) { res.json({ list: [] }); }
+  });
+  app.post('/admin/broadcast', async (req, res) => {
+    if (!owner(req, res)) return;
+    if (!ulimit(req.user || 'k', 'bc', 10, 3600000)) return res.status(429).json({ error: 'بعتّ إشعارات كتير، استنى شوية' });
+    const B = req.body || {}, title = String(B.title || '').trim().slice(0, 80), body = String(B.body || '').trim().slice(0, 400); let go = String(B.go || '').trim().slice(0, 300);
+    if (!title) return res.status(400).json({ error: 'اكتب عنوان للإشعار' });
+    if (go && !/^(#\/|https:\/\/)/.test(go)) return res.status(400).json({ error: 'الرابط لازم يبدأ بـ #/ أو https://' });
+    try {
+      const id = mkId(); await fbReq('PUT', 'broadcasts/' + id, { t: Date.now(), title, body, go, by: req.user || 'admin' });
+      const o = (await fbReq('GET', 'broadcasts').catch(() => null)) || {}, ids = Object.keys(o).sort(); if (ids.length > 30) { const del = {}; ids.slice(0, ids.length - 30).forEach(k => del['broadcasts/' + k] = null); await multi(del).catch(() => {}); }
+      bcCache.t = 0; res.json({ ok: true, id });
+    } catch (e) { fail(res, e); }
+  });
+  app.delete('/admin/broadcast/:id', async (req, res) => {
+    if (!owner(req, res)) return; const id = String(req.params.id || ''); if (!/^[a-z0-9]{6,20}$/i.test(id)) return res.status(400).json({ error: 'غلط' });
+    try { await fbReq('DELETE', 'broadcasts/' + id); bcCache.t = 0; res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
   app.post('/admin/users/:u/ban', async (req, res) => {
     if (!owner(req, res)) return; const u = req.params.u; if (!UK.test(u)) return res.status(400).json({ error: 'مستخدم غلط' });
     if (!ulimit(req.user || 'k', 'adm', 60, 60000)) return res.status(429).json({ error: 'استنى شوية' });
