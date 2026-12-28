@@ -34,15 +34,23 @@ module.exports = function (app, D) {
   const push = require('./push')(app, D, subs);
   const dnm = u => { try { return /^u[0-9a-f]+$/.test(u) ? Buffer.from(u.slice(1), 'hex').toString('utf8').slice(0, 24) : String(u).slice(0, 24); } catch { return ''; } };
   function emit(users, evt) { const line = 'data: ' + JSON.stringify(evt) + '\n\n'; for (const u of users) { const set = subs.get(u); if (set) for (const r of set) { try { r.write(line); } catch {} } } }
+  /* v13.58: حضور لحظي (متصل/آخر ظهور) بيتبعت للي بينك وبينهم محادثة خاصة، بدل ما العميل يسأل كل شوية */
+  const partners = new Map();
+  async function partnersOf(u) {
+    const c = partners.get(u); if (c && Date.now() - c.t < 600000) return c.s; const s = new Set();
+    try { const ids = Object.keys((await fbReq('GET', 'ugroups/' + u)) || {}).slice(0, MAXG), gs = await Promise.all(ids.map(id => fbReq('GET', 'groups/' + id).catch(() => null))); for (const g of gs) if (g && g.type === 'dm' && g.members) for (const x of Object.keys(g.members)) if (x !== u) s.add(x); } catch {}
+    partners.set(u, { t: Date.now(), s }); if (partners.size > 5000) partners.clear(); return s;
+  }
+  async function presence(u, on) { try { const p = await profile(u).catch(() => null); if (p && p.hs) return; const s = await partnersOf(u); emit([...s], { t: 'pr', u, on: on ? 1 : 0, ls: Date.now() }); } catch {} }
   app.get('/chat/stream', async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
     res.write('retry: 3000\n\ndata: {"t":"hi"}\n\n');
     let set = subs.get(me); if (!set) subs.set(me, set = new Set());
     while (set.size >= 5) { const o = set.values().next().value; set.delete(o); try { o.end(); } catch {} }
-    set.add(res);
+    set.add(res); if (set.size === 1) presence(me, 1);
     const hb = setInterval(() => { try { res.write(': hb\n\n'); } catch {} }, 20000);
-    req.on('close', () => { clearInterval(hb); set.delete(res); if (!set.size && subs.get(me) === set) { subs.delete(me); fbReq('PATCH', 'profiles/' + me, { ls: Date.now() }).catch(() => {}); } });
+    req.on('close', () => { clearInterval(hb); set.delete(res); if (!set.size && subs.get(me) === set) { subs.delete(me); fbReq('PATCH', 'profiles/' + me, { ls: Date.now() }).catch(() => {}); setTimeout(() => { if (!subs.has(me)) presence(me, 0); }, 4000); } });
   });
   const rl = new Map();
   function ulimit(u, kind, max, win) {
