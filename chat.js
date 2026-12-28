@@ -31,6 +31,8 @@ module.exports = function (app, D) {
   });
   /* بث لحظي: اتصال SSE واحد لكل جهاز، السيرفر بيدفع حدث صغير (مفيهوش محتوى) أول ما حاجة تحصل */
   const subs = new Map();
+  const push = require('./push')(app, D, subs);
+  const dnm = u => { try { return /^u[0-9a-f]+$/.test(u) ? Buffer.from(u.slice(1), 'hex').toString('utf8').slice(0, 24) : String(u).slice(0, 24); } catch { return ''; } };
   function emit(users, evt) { const line = 'data: ' + JSON.stringify(evt) + '\n\n'; for (const u of users) { const set = subs.get(u); if (set) for (const r of set) { try { r.write(line); } catch {} } } }
   app.get('/chat/stream', async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
@@ -305,6 +307,7 @@ module.exports = function (app, D) {
       if (!g.rot && t - (g.rt || g.at || t) > ROT_AFTER) o['groups/' + gid + '/rot'] = true;   // تدوير دوري للمفتاح
       await multi(o);
       emit(Object.keys(g.members), { t: 'm', g: gid, id, k: B.m, u: me });
+      if (B.m === 'm') push.notify(Object.keys(g.members).filter(x => x !== me), { title: 'ماي شات', body: 'رسالة جديدة من ' + dnm(me), tag: 'fc' + gid, go: '#/forum/' + gid }, gid).catch(() => {});
       if (Math.random() < 0.03) prune(gid).catch(() => {});
       res.json({ id, t });
     } catch (e) { fail(res, e); }
