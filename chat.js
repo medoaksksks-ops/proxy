@@ -33,7 +33,7 @@ module.exports = function (app, D) {
   const subs = new Map();
   const push = require('./push')(app, D, subs);
   const dnm = u => { try { return /^u[0-9a-f]+$/.test(u) ? Buffer.from(u.slice(1), 'hex').toString('utf8').slice(0, 24) : String(u).slice(0, 24); } catch { return ''; } };
-  function emit(users, evt) { const line = 'data: ' + JSON.stringify(evt) + '\n\n'; for (const u of users) { const set = subs.get(u); if (set) for (const r of set) { try { r.write(line); } catch {} } } }
+  function emit(users, evt) { if (evt && evt.t === 'gr' && typeof partners !== 'undefined') partners.clear(); const line = 'data: ' + JSON.stringify(evt) + '\n\n'; for (const u of users) { const set = subs.get(u); if (set) for (const r of set) { try { r.write(line); } catch {} } } }
   /* v13.58: حضور لحظي (متصل/آخر ظهور) بيتبعت للي بينك وبينهم محادثة خاصة، بدل ما العميل يسأل كل شوية */
   const partners = new Map();
   async function partnersOf(u) {
@@ -50,7 +50,7 @@ module.exports = function (app, D) {
     while (set.size >= 5) { const o = set.values().next().value; set.delete(o); try { o.end(); } catch {} }
     set.add(res); if (set.size === 1) presence(me, 1);
     const hb = setInterval(() => { try { res.write(': hb\n\n'); } catch {} }, 20000);
-    req.on('close', () => { clearInterval(hb); set.delete(res); if (!set.size && subs.get(me) === set) { subs.delete(me); fbReq('PATCH', 'profiles/' + me, { ls: Date.now() }).catch(() => {}); setTimeout(() => { if (!subs.has(me)) presence(me, 0); }, 4000); } });
+    let gone = false; const onGone = () => { if (gone) return; gone = true; clearInterval(hb); set.delete(res); if (!set.size && subs.get(me) === set) { subs.delete(me); fbReq('PATCH', 'profiles/' + me, { ls: Date.now() }).catch(() => {}); setTimeout(() => { if (!subs.has(me)) presence(me, 0); }, 4000); } }; req.on('close', onGone); res.on('close', onGone);
   });
   const rl = new Map();
   function ulimit(u, kind, max, win) {
