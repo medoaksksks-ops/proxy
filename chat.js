@@ -333,17 +333,33 @@ module.exports = function (app, D) {
     if (T.length && process.env.TURN_USER && process.env.TURN_CRED) ice.push({ urls: T, username: process.env.TURN_USER, credential: process.env.TURN_CRED });
     res.json({ ice });
   });
+  const rings = new Map();   // gid -> {c,u,t,members} — الرنة الحالية (للي مش فاتح الموقع: بيجيبها أول ما يفتح)
+  const RING_MS = 30000;
+  app.get('/chat/call/pending', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return; const now = Date.now(), out = [];
+    for (const [g, r] of rings) { if (now - r.t > RING_MS) { rings.delete(g); continue; } if (r.members.includes(me) && r.u !== me) out.push({ g, c: r.c, u: r.u, n: dnm(r.u), grp: r.grp ? 1 : 0, age: now - r.t }); }
+    res.json({ calls: out });
+  });
   app.post('/chat/groups/:id/call', async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
-    const B = req.body || {}, k = String(B.k || ''), c = String(B.c || '');
-    if (!['offer', 'answer', 'ice', 'end', 'busy'].includes(k) || !/^[A-Za-z0-9]{6,24}$/.test(c)) return res.status(400).json({ error: 'طلب غلط' });
+    const B = req.body || {}, k = String(B.k || ''), c = String(B.c || ''), to = B.to == null ? '' : String(B.to);
+    if (!['ring', 'join', 'offer', 'answer', 'ice', 'end', 'busy'].includes(k) || !/^[A-Za-z0-9]{6,24}$/.test(c)) return res.status(400).json({ error: 'طلب غلط' });
     const d = B.d == null ? null : String(typeof B.d === 'string' ? B.d : JSON.stringify(B.d)); if (d && d.length > 12000) return res.status(413).json({ error: 'كبير' });
-    if (!ulimit(me, 'call' + (k === 'offer' ? 'o' : ''), k === 'offer' ? 6 : 150, k === 'offer' ? 300000 : 60000)) return res.status(429).json({ error: 'كتير قوي، استنى شوية' });
+    if (!ulimit(me, 'call' + (k === 'ring' ? 'o' : ''), k === 'ring' ? 6 : 400, k === 'ring' ? 300000 : 60000)) return res.status(429).json({ error: 'كتير قوي، استنى شوية' });
     try {
-      const g = await member(req, res, me); if (!g) return;
-      if (g.type !== 'dm') return res.status(400).json({ error: 'المكالمات للمحادثات الخاصة بس' });
-      const to = Object.keys(g.members).filter(x => x !== me); emit(to, { t: 'call', g: req.params.id, u: me, k, c, d });
-      if (k === 'offer') push.notify(to, { title: 'ماي شات', body: 'مكالمة واردة من ' + dnm(me), tag: 'fcall' + req.params.id, go: '#/forum/' + req.params.id, force: 1 }, req.params.id + 'call').catch(() => {});
+      const g = await member(req, res, me); if (!g) return; const gid = req.params.id, all = Object.keys(g.members);
+      if (all.length > 12) return res.status(400).json({ error: 'المحادثة كبيرة قوي للمكالمات' });
+      const others = all.filter(x => x !== me);
+      if (['offer', 'answer', 'ice'].includes(k) && !others.includes(to)) return res.status(400).json({ error: 'مستلم غلط' });
+      const dest = to && others.includes(to) ? [to] : others;
+      if (k === 'ring') {
+        const cur = rings.get(gid); if (cur && Date.now() - cur.t < RING_MS && cur.u !== me) return res.status(409).json({ error: 'في مكالمة شغالة في المحادثة دي' });
+        if (rings.size > 300) for (const [x, v] of rings) if (Date.now() - v.t > RING_MS) rings.delete(x);
+        rings.set(gid, { c, u: me, t: Date.now(), members: all, grp: g.type !== 'dm' });
+        const ttl = g.type === 'dm' ? 'مكالمة واردة من ' + dnm(me) : 'مكالمة جماعية من ' + dnm(me);
+        [0, 9000, 18000].forEach((w, i) => setTimeout(() => { const r = rings.get(gid); if (r && r.c === c) push.notify(others, { title: 'ماي شات', body: ttl, tag: 'fcall' + gid, go: '#/forum/' + gid, force: 1, call: 1 }, gid + 'call' + i).catch(() => {}); }, w));
+      } else if (k === 'end') { const r = rings.get(gid); if (r && r.c === c && r.u === me) rings.delete(gid); }
+      emit(dest, { t: 'call', g: gid, u: me, n: dnm(me), k, c, d, grp: g.type !== 'dm' ? 1 : 0, to: to || undefined });
       res.json({ ok: true });
     } catch (e) { fail(res, e); }
   });

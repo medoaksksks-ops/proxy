@@ -37,7 +37,7 @@ module.exports = function (app, D, subsMap) {
   const sk = ep => nodeCrypto.createHash('sha256').update(ep).digest('hex').slice(0, 24);
   async function send(u, id, sub, payload) {
     const k = await vapid(), url = new URL(sub.ep);
-    const r = await fetch(sub.ep, { method: 'POST', headers: { Authorization: 'vapid t=' + jwt(url.origin, k.priv) + ', k=' + k.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '3600', Urgency: 'high' }, body: encrypt(sub, JSON.stringify(payload)), signal: AbortSignal.timeout(10000) });
+    const r = await fetch(sub.ep, { method: 'POST', headers: { Authorization: 'vapid t=' + jwt(url.origin, k.priv) + ', k=' + k.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: payload && payload.call ? '30' : '3600', Urgency: 'high' }, body: encrypt(sub, JSON.stringify(payload)), signal: AbortSignal.timeout(10000) });
     if (r.status === 404 || r.status === 410) await fbReq('PUT', 'push/' + u + '/' + id, null).catch(() => {});
     else if (!r.ok) log.warn && log.warn('push ' + r.status);
     return r.status;
