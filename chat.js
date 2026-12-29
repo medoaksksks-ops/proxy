@@ -325,6 +325,28 @@ module.exports = function (app, D) {
     if (!ulimit(me, 'ty', 20, 30000)) return res.json({ ok: true });
     try { const g = await member(req, res, me); if (!g) return; emit(Object.keys(g.members).filter(x => x !== me), { t: 'ty', g: req.params.id, u: me, v: req.body && req.body.v === 'rec' ? 'rec' : 'txt' }); res.json({ ok: true }); } catch (e) { fail(res, e); }
   });
+  /* v13.60: مكالمات صوتية 30 ثانية — السيرفر وسيط إشارات بس (SDP/ICE)، الصوت نفسه WebRTC من جهاز لجهاز ومشفّر DTLS-SRTP */
+  app.get('/chat/call/ice', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    const ice = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+    const T = String(process.env.TURN_URLS || '').split(',').map(x => x.trim()).filter(x => /^turns?:/i.test(x));
+    if (T.length && process.env.TURN_USER && process.env.TURN_CRED) ice.push({ urls: T, username: process.env.TURN_USER, credential: process.env.TURN_CRED });
+    res.json({ ice });
+  });
+  app.post('/chat/groups/:id/call', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    const B = req.body || {}, k = String(B.k || ''), c = String(B.c || '');
+    if (!['offer', 'answer', 'ice', 'end', 'busy'].includes(k) || !/^[A-Za-z0-9]{6,24}$/.test(c)) return res.status(400).json({ error: 'طلب غلط' });
+    const d = B.d == null ? null : String(typeof B.d === 'string' ? B.d : JSON.stringify(B.d)); if (d && d.length > 12000) return res.status(413).json({ error: 'كبير' });
+    if (!ulimit(me, 'call' + (k === 'offer' ? 'o' : ''), k === 'offer' ? 6 : 150, k === 'offer' ? 300000 : 60000)) return res.status(429).json({ error: 'كتير قوي، استنى شوية' });
+    try {
+      const g = await member(req, res, me); if (!g) return;
+      if (g.type !== 'dm') return res.status(400).json({ error: 'المكالمات للمحادثات الخاصة بس' });
+      const to = Object.keys(g.members).filter(x => x !== me); emit(to, { t: 'call', g: req.params.id, u: me, k, c, d });
+      if (k === 'offer') push.notify(to, { title: 'ماي شات', body: 'مكالمة واردة من ' + dnm(me), tag: 'fcall' + req.params.id, go: '#/forum/' + req.params.id, force: 1 }, req.params.id + 'call').catch(() => {});
+      res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  });
   app.post('/chat/groups/:id/read', async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
     const id = String((req.body && req.body.id) || ''); if (!MID.test(id)) return res.status(400).json({ error: 'رسالة غلط' });
