@@ -69,5 +69,16 @@ module.exports = function (app, D, subsMap) {
     const me = await acAuth(req, res); if (!me) return; const ep = String((req.body || {}).endpoint || '');
     try { if (ep) await fbReq('PUT', 'push/' + me + '/' + sk(ep), null); else await fbReq('PUT', 'push/' + me, null); res.json({ ok: true }); } catch { res.status(500).json({ error: 'فشل' }); }
   });
+  const tl = new Map();
+  app.post('/chat/push/test', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    if (Date.now() - (tl.get(me) || 0) < 8000) return res.status(429).json({ error: 'استنى كام ثانية وجرّب تاني' }); tl.set(me, Date.now());
+    try {
+      const all = (await fbReq('GET', 'push/' + me).catch(() => null)) || {}, ids = Object.entries(all).filter(([, v]) => v && v.ep);
+      if (!ids.length) return res.json({ ok: false, n: 0, error: 'مفيش جهاز مسجّل. دوس «فعّل» الأول.' });
+      const codes = []; for (const [id, sub] of ids) codes.push(await send(me, id, sub, { title: 'ماي شات', body: 'ده إشعار تجريبي ✓ الإشعارات شغّالة', tag: 'fctest', go: '#/forum', force: 1 }).catch(() => 0));
+      res.json({ ok: codes.some(c => c >= 200 && c < 300), n: ids.length, codes });
+    } catch { res.status(500).json({ error: 'فشل' }); }
+  });
   return { notify, _t: { encrypt, jwt, vapid } };
 };
