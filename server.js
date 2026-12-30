@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.61.0-STABLE';
+const SERVER_VERSION = '13.62.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -151,7 +151,7 @@ function gateTake(key, rps = GATE_RPS, burst = GATE_BURST) {
   b.n = Math.min(burst, b.n + (now - b.t) / 1000 * rps); b.t = now; if (b.n < 1) return false; b.n -= 1; return true;
 }
 setInterval(() => { const now = Date.now(); for (const [k, b] of gateBuckets) if (now - b.t > 60000) gateBuckets.delete(k); }, 60000).unref();
-const GATE_PUBLIC = new Set(['/', '/health', '/auth/enter', '/auth/logout', '/broadcasts', '/admin', '/cookies', '/cookies-panel', '/favicon.ico']);
+const GATE_PUBLIC = new Set(['/', '/health', '/time', '/auth/enter', '/auth/logout', '/broadcasts', '/admin', '/cookies', '/cookies-panel', '/favicon.ico']);
 const GATE_PUBLIC_RE = /^\/ai\/(img|vid)\/[a-f0-9]{24}\.\w{2,4}$|^\/ai\/share\/[a-z0-9]{8}$/;
 const GATE_OWNERS = new Set(String(process.env.OWNER_USERS || 'hema').split(',').map(x => x.trim().toLowerCase()).filter(Boolean).map(x => 'u' + Buffer.from(x, 'utf8').toString('hex')));
 const gateSess = new Map(), gateBad = new Map();
@@ -6726,6 +6726,7 @@ app.get('/video/qualities', async (req, res) => {
 /**
  * GET /health
  */
+app.get('/time', (req, res) => { res.setHeader('Cache-Control', 'no-store'); res.json({ t: Date.now() }); });   // وقت السيرفر — العميل مبيعتمدش على ساعة الجهاز
 app.get('/health', (req, res) => {
   res.json({
     status: 'operational',
