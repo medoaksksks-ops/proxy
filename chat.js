@@ -340,6 +340,30 @@ module.exports = function (app, D) {
     for (const [g, r] of rings) { if (now - r.t > RING_MS) { rings.delete(g); continue; } if (r.members.includes(me) && r.u !== me) out.push({ g, c: r.c, u: r.u, n: dnm(r.u), grp: r.grp ? 1 : 0, age: now - r.t }); }
     res.json({ calls: out });
   });
+  /* v13.63: سجل المكالمات — السيرفر هو اللي بيحسب النتيجة (ردّ/فاتت/رفض) ويخزّنها لكل مشارك، فتظهر على كل أجهزته حتى لو كان مقفول الموقع */
+  const callTr = new Map();
+  async function callDone(c) {
+    const r = callTr.get(c); if (!r) return; callTr.delete(c); clearTimeout(r.tm);
+    const first = r.ans.size ? Math.min(...r.ans.values()) : 0, dur = first ? Math.max(0, Math.round((Date.now() - first) / 1000)) : 0, upd = {};
+    for (const u of r.members) { const mine = u === r.from, s = mine ? (r.ans.size ? 'ans' : 'noans') : r.ans.has(u) ? 'ans' : r.dec.has(u) ? 'dec' : 'miss'; upd['calllog/' + u + '/' + c] = { g: r.g, f: r.from, o: mine ? 1 : 0, s, t: r.t, d: s === 'ans' ? dur : 0, grp: r.grp ? 1 : 0 }; }
+    try { await multi(upd); } catch (e) { log.warn('calllog: ' + String((e && e.message) || e)); }
+    const miss = r.members.filter(u => u !== r.from && !r.ans.has(u) && !r.dec.has(u));
+    if (miss.length) push.notify(miss, { title: 'ماي شات', body: 'مكالمة فائتة من ' + dnm(r.from), tag: 'fmiss' + r.g, go: '#/forum/' + r.g }, r.g + 'miss' + c).catch(() => {});
+  }
+  app.get('/chat/calls', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    if (!ulimit(me, 'clg', 30, 60000)) return res.status(429).json({ error: 'كتير قوي، استنى شوية' });
+    try {
+      const o = (await fbReq('GET', 'calllog/' + me)) || {}, ks = Object.keys(o).filter(k => o[k] && o[k].t).sort((a, b) => o[b].t - o[a].t), drop = ks.slice(40);
+      if (drop.length) { const u = {}; drop.forEach(k => { u['calllog/' + me + '/' + k] = null; }); multi(u).catch(() => {}); }
+      res.set('Cache-Control', 'no-store'); res.json({ calls: ks.slice(0, 40).map(k => Object.assign({ c: k }, o[k])) });
+    } catch (e) { fail(res, e); }
+  });
+  app.post('/chat/calls/clear', async (req, res) => {
+    const me = await acAuth(req, res); if (!me) return;
+    if (!ulimit(me, 'clc', 6, 60000)) return res.status(429).json({ error: 'كتير قوي، استنى شوية' });
+    try { await fbReq('DELETE', 'calllog/' + me); res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
   app.post('/chat/groups/:id/call', async (req, res) => {
     const me = await acAuth(req, res); if (!me) return;
     const B = req.body || {}, k = String(B.k || ''), c = String(B.c || ''), to = B.to == null ? '' : String(B.to);
@@ -356,9 +380,17 @@ module.exports = function (app, D) {
         const cur = rings.get(gid); if (cur && Date.now() - cur.t < RING_MS && cur.u !== me) return res.status(409).json({ error: 'في مكالمة شغالة في المحادثة دي' });
         if (rings.size > 300) for (const [x, v] of rings) if (Date.now() - v.t > RING_MS) rings.delete(x);
         rings.set(gid, { c, u: me, t: Date.now(), members: all, grp: g.type !== 'dm' });
+        if (callTr.size > 400) for (const [x, v] of callTr) if (Date.now() - v.t > 120000) { clearTimeout(v.tm); callTr.delete(x); }
+        callTr.set(c, { g: gid, from: me, t: Date.now(), members: all, grp: g.type !== 'dm', ans: new Map(), dec: new Set(), tm: setTimeout(() => callDone(c), 80000) });
         const ttl = g.type === 'dm' ? 'مكالمة واردة من ' + dnm(me) : 'مكالمة جماعية من ' + dnm(me);
         [0, 9000, 18000].forEach((w, i) => setTimeout(() => { const r = rings.get(gid); if (r && r.c === c) push.notify(others, { title: 'ماي شات', body: ttl, tag: 'fcall' + gid, go: '#/forum/' + gid, force: 1, call: 1 }, gid + 'call' + i).catch(() => {}); }, w));
       } else if (k === 'end') { const r = rings.get(gid); if (r && r.c === c && r.u === me) rings.delete(gid); }
+      { const tr = callTr.get(c);
+        if (tr && tr.g === gid) {
+          if ((k === 'answer' || k === 'join') && me !== tr.from && !tr.ans.has(me)) { tr.ans.set(me, Date.now()); tr.dec.delete(me); if (tr.ans.size === 1) { const r = rings.get(gid); if (r && r.c === c) rings.delete(gid); } }
+          else if (k === 'busy' && me !== tr.from && !tr.ans.has(me)) tr.dec.add(me);
+          else if (k === 'end') { if (me !== tr.from && !tr.ans.has(me)) tr.dec.add(me); if (me === tr.from || g.type === 'dm') setTimeout(() => callDone(c), 400); }
+        } }
       emit(dest, { t: 'call', g: gid, u: me, n: dnm(me), k, c, d, grp: g.type !== 'dm' ? 1 : 0, to: to || undefined });
       res.json({ ok: true });
     } catch (e) { fail(res, e); }
@@ -498,14 +530,15 @@ module.exports = function (app, D) {
     if (!acLimit(req, res, 40, 'k9')) return;
     const me = await acAuth(req, res); if (!me) return;
     try {
-      const { p, b } = await allProfiles(), q = String(req.query.q || '').trim().toLowerCase().slice(0, 24), out = [];
+      const { p, b } = await allProfiles(), q = String(req.query.q || '').trim().toLowerCase().slice(0, 24), onlyOn = req.query.on === '1', out = []; let onc = 0;
       for (const [u, x] of Object.entries(p)) {
         if (u === me || !x || !x.name || !x.pub || x.nd || b[u] || !UK.test(u)) continue;
+        if (onlyOn && (x.hs || !subs.has(u))) continue;
         if (q && !(String(x.name).toLowerCase().includes(q) || String(x.dn || '').toLowerCase().includes(q))) continue;
-        const o = pub(u, x); o.on = !x.hs && subs.has(u); out.push(o);
+        const o = pub(u, x); o.on = !x.hs && subs.has(u); if (o.on) onc++; out.push(o);
       }
       out.sort((a, b2) => (b2.on ? 1 : 0) - (a.on ? 1 : 0) || (b2.ver ? 1 : 0) - (a.ver ? 1 : 0) || ((b2.ls || 0) - (a.ls || 0)) || String(a.name).localeCompare(String(b2.name)));
-      res.set('Cache-Control', 'no-store'); res.json({ people: out.slice(0, 60), total: out.length });
+      res.set('Cache-Control', 'no-store'); res.json({ people: out.slice(0, 60), total: out.length, online: onc });
     } catch (e) { fail(res, e); }
   });
 
