@@ -8,7 +8,7 @@ module.exports = function (app, D) {
   /* ===== v13.64: تشفير الميتاداتا في قاعدة البيانات =====
      مين في أنهي محادثة، مين كلّم مين، وامتى — كلها بتتخزّن مشفّرة (AES-256-GCM) وأسماء المسارات مجزّأة بـ HMAC بمفتاح META_KEY اللي في السيرفر بس.
      لو قاعدة البيانات اتسرّبت أو اتفتحت قواعدها غلط: هتلاقي كتل مشفّرة ومعرّفات عشوائية، مفيش أسماء ولا علاقات ولا أوقات. */
-  const MKEY = String(process.env.META_KEY || ''), SEALED = MKEY.length >= 24;
+  const MKEY = String(process.env.META_KEY || ''), SEALED = MKEY.length >= 32;   // v13.66: أقل من 32 حرف = مش مقبول
   const KENC = SEALED ? nodeCrypto.createHash('sha256').update('enc|' + MKEY).digest() : null, KMAC = SEALED ? nodeCrypto.createHash('sha256').update('mac|' + MKEY).digest() : null;
   const hm = (...p) => nodeCrypto.createHmac('sha256', KMAC).update(p.join('\x00')).digest('hex').slice(0, 32);
   const GK = g => SEALED ? hm('g', g) : g, UH = u => SEALED ? hm('u', u) : u, UM = (u, g) => SEALED ? hm('m', u, g) : u, UG = (u, g) => SEALED ? hm('p', u, g) : g;
@@ -156,7 +156,7 @@ module.exports = function (app, D) {
     await fbReq('PUT', 'sealmeta', { fp, v: 1, done: Date.now() });
     log.info && log.info('seal: migrated ' + ng + ' groups, ' + nm + ' media in ' + (Date.now() - t0) + 'ms');
   }
-  const runSeal = async () => { try { await migrateSeal(); sealReady = true; sealErr = ''; } catch (e) { sealReady = false; sealErr = String((e && e.message) || e); log.warn && log.warn('seal: ' + sealErr); const tm = setTimeout(runSeal, 60000); if (tm.unref) tm.unref(); } };
+  const runSeal = async () => { try { if (!SEALED && (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID) && process.env.ALLOW_UNSEALED !== '1') throw new Error('META_KEY ناقص أو أقصر من 32 حرف — الدردشة متوقفة عشان متشتغلش من غير تشفير الميتاداتا'); await migrateSeal(); sealReady = true; sealErr = ''; } catch (e) { sealReady = false; sealErr = String((e && e.message) || e); log.warn && log.warn('seal: ' + sealErr); const tm = setTimeout(runSeal, 60000); if (tm.unref) tm.unref(); } };
   runSeal();
 
   /* ---- بروفايل ---- */
