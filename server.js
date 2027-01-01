@@ -20,7 +20,7 @@ require('dotenv').config();
 // (bgutils-js + jsdom) ويجدده كل 4 ساعات، من غير أي توكن يدوي.
 // v13.7.0 — DIAG-FIX: لوحة مشاكل + سجل عمليات + تقرير للنسخ، إصلاح تنزيل ffmpeg (كان بيتكرر بالتوازي),
 // كاش الجودات/المعلومات المتدهورة، الترجمة/الصوت بدون انتظار طويل، سقف عمليات yt-dlp حسب الرام/المعالج.
-const SERVER_VERSION = '13.64.0-STABLE';
+const SERVER_VERSION = '13.65.0-STABLE';
 
 // Agent واحد بيعيد استخدام نفس اتصالات TCP/TLS بدل ما يفتح اتصال جديد لكل
 // طلب لجوجل — ده اللي بيدي إحساس "سريع" فعلي في البث والـ API calls
@@ -7755,12 +7755,12 @@ function requireCookies(req, res, next) {
   res.status(503).json({ error: 'كوكيز يوتيوب غير جاهزة على السيرفر — حدّثها من /cookies', cookiesReady: false });
 }
 
-const ME_TTL = { recommended: 90 * 1000, subscriptions: 60 * 1000, history: 45 * 1000, liked: 90 * 1000, watchlater: 60 * 1000 };
+const ME_TTL = { recommended: 120 * 1000, subscriptions: 90 * 1000, history: 75 * 1000, liked: 150 * 1000, watchlater: 90 * 1000 };   // v13.65: كاش أطول = ردود فورية أكتر
 
 const ME_FULL_CAP = 5000;
 function meInvalidate(kind) { for (const k of [...feedCache.map.keys()]) if (k.startsWith(`me_${kind}_`) || k === `me_full_${kind}`) feedCache.delete(k); }
 /* كل الفيديوهات (من غير حد 30/150): بتتجاب مرة وبتتكاشّى 5 دقايق، وطلب واحد بس بيشتغل في نفس الوقت */
-const ME_FULL_TTL = { history: 120 * 1000 };
+const ME_FULL_TTL = { history: 10 * 60 * 1000, liked: 10 * 60 * 1000 };   // v13.65: كان بيعيد جلب 5000 فيديو (20 ثانية+) كل دقيقتين
 let meActive = Date.now();
 async function meFull(kind) {
   const key = `me_full_${kind}`, hit = feedCache.get(key); if (hit) return hit;
@@ -7781,7 +7781,7 @@ async function meWarm(full) {
   } finally { meWarming = false; }
 }
 setTimeout(() => meWarm(true).catch(() => {}), 8000).unref();
-setInterval(() => { meWarm(true).catch(() => {}); }, 75 * 1000).unref();
+setInterval(() => { meWarm(true).catch(() => {}); }, 60 * 1000).unref();   // v13.65: التسخين بيجدد الصفحات الأولى قبل ما تنتهي صلاحيتها
 Object.keys(ACCOUNT_SOURCES).forEach(kind => {
   app.get(`/api/me/${kind}`, requireCookies, async (req, res) => {
     try {
